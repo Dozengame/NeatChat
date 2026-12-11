@@ -16,6 +16,12 @@ jest.mock("../app/client/api", () => ({
   ClientApi: jest.fn(),
 }));
 
+// This suite exercises MCP recovery with a synthetic plugin ID. The context
+// estimator reads local function schemas before sending the mocked request.
+jest.mock("../app/store/plugin", () => ({
+  usePluginStore: { getState: () => ({ getAsTools: () => [[], {}] }) },
+}));
+
 jest.mock("../app/mcp/actions", () => ({
   executeMcpAction: (...args: [string, unknown]) => executeMcpAction(...args),
   getAllTools: () => getAllTools(),

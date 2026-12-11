@@ -1,4 +1,8 @@
 import webpack from "webpack";
+import customInstructions from "./app/utils/custom-instructions.cjs";
+
+// Fail the incoming deployment before it can serve an invalid default.
+customInstructions.parseDefaultCustomInstructions(process.env.DEFAULT_CUSTOM_INSTRUCTIONS);
 
 const mode = process.env.BUILD_MODE ?? "standalone";
 console.log("[Next] build mode", mode);

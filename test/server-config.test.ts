@@ -45,6 +45,10 @@ import {
 } from "../app/utils/public-app-config";
 import { resolveServerModelConfig } from "../app/utils/server-model-defaults";
 import { parseUpdateAnnouncementJson } from "../app/utils/update-announcement";
+import {
+  CUSTOM_INSTRUCTIONS_MAX_LENGTH,
+  DEFAULT_CUSTOM_INSTRUCTIONS,
+} from "../app/utils/custom-instructions.cjs";
 
 describe("parseDefaultTemperature", () => {
   test("returns undefined when OPENAI_TEMPERATURE is empty or invalid", () => {
@@ -73,6 +77,39 @@ describe("OpenAI Responses config", () => {
 
   afterAll(() => {
     process.env = originalEnv;
+  });
+
+  test("publishes multiline custom instructions and deployment budgets in the config hash", () => {
+    delete process.env.DEFAULT_CUSTOM_INSTRUCTIONS;
+    delete process.env.OPENAI_CONTEXT_BUDGET_TOKENS;
+    const original = buildPublicAppConfig();
+    expect(original.defaults.customInstructions).toBe(
+      DEFAULT_CUSTOM_INSTRUCTIONS,
+    );
+    expect(original.defaults.contextBudgetTokens).toBe(16384);
+    process.env.DEFAULT_CUSTOM_INSTRUCTIONS = " \r\n ";
+    expect(buildPublicAppConfig().configHash).toBe(original.configHash);
+    process.env.DEFAULT_CUSTOM_INSTRUCTIONS = "one\r\ntwo";
+    const changed = buildPublicAppConfig();
+    expect(changed.defaults.customInstructions).toBe("one\ntwo");
+    expect(changed.configHash).not.toBe(original.configHash);
+    process.env.OPENAI_CONTEXT_BUDGET_TOKENS = "0";
+    const disabled = buildPublicAppConfig();
+    expect(disabled.defaults.contextBudgetTokens).toBe(0);
+    expect(disabled.configHash).not.toBe(changed.configHash);
+    process.env.OPENAI_CONTEXT_BUDGET_TOKENS = "32000";
+    expect(buildPublicAppConfig().defaults.contextBudgetTokens).toBe(32000);
+  });
+
+  test("rejects oversized deployment instructions without including the prompt in the error", () => {
+    const text = "x".repeat(CUSTOM_INSTRUCTIONS_MAX_LENGTH);
+    process.env.DEFAULT_CUSTOM_INSTRUCTIONS = text;
+    expect(buildPublicAppConfig().defaults.customInstructions).toBe(text);
+    process.env.DEFAULT_CUSTOM_INSTRUCTIONS += "x";
+    expect(() => buildPublicAppConfig()).toThrow(
+      "DEFAULT_CUSTOM_INSTRUCTIONS exceeds",
+    );
+    expect(() => buildPublicAppConfig()).not.toThrow(text);
   });
 
   test("detects GPT-5 and newer model names", () => {
@@ -706,6 +743,27 @@ describe("OpenAI Responses config", () => {
       promptCacheKey: "project-neatchat",
     });
   });
+
+  test.each([
+    ["gpt-6.2-sol", "auto"],
+    ["gpt-6.2-astra-2026-12-10", "auto"],
+    ["gpt-6.1-sol", "all_turns"],
+    ["gpt-6.1-terra", "all_turns"],
+    ["gpt-6-luna", "all_turns"],
+  ])(
+    "adapts the deployment context for default model %s",
+    (model, expected) => {
+      process.env.DEFAULT_MODEL = model;
+      process.env.WEBUI_ALLOWED_MODELS = `${model}@OpenAI`;
+      process.env.OPENAI_REASONING_CONTEXT = "all_turns";
+      const config = buildPublicAppConfig();
+      expect(config.defaults.reasoningContext).toBe(expected);
+      expect(config.forced.reasoningContext).toBe(expected);
+      expect(config.configuredReasoningContext).toBe("all_turns");
+      process.env.OPENAI_REASONING_CONTEXT = "current_turn";
+      expect(buildPublicAppConfig().configHash).not.toBe(config.configHash);
+    },
+  );
 
   test("publishes a reasoning effort UI allowlist and keeps the default visible", () => {
     process.env.CUSTOM_MODELS = "-all,gpt-5.6-terra@openai";

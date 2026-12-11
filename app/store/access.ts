@@ -18,6 +18,7 @@ import {
   CHATGLM_BASE_URL,
 } from "../constant";
 import { getClientConfig } from "../config/client";
+import { DEFAULT_CONTEXT_BUDGET_TOKENS } from "../utils/context-budget";
 import { createPersistStore } from "../utils/store";
 import { ensure } from "../utils/clone";
 import {
@@ -37,6 +38,10 @@ import {
 import {
   applyConfiguredOpenAIResponsesReasoningEffortDefault,
   applyOpenAIResponsesModelConstraints,
+  getOpenAIResponsesDeploymentContext,
+  isGpt62Model,
+  isOpenAIResponsesAdvancedModelConfig,
+  isOpenAIResponsesReasoningContextSupported,
   getMaxOutputTokensForReasoningEffort,
   OPENAI_RESPONSES_DEFAULT_MODEL,
   resolveOpenAIResponsesReasoningEffortDefault,
@@ -196,6 +201,7 @@ export const MODEL_CONFIG_FIELDS = [
   "textVerbosity",
   "compressMessageLengthThreshold",
   "historyMessageCount",
+  "contextBudgetTokens",
   "sendMemory",
   "enableInjectSystemPrompts",
   "template",
@@ -272,6 +278,9 @@ function getServerModelConfig(publicConfig: PublicAppConfig) {
     compressMessageLengthThreshold:
       publicConfig.defaults.compressMessageLengthThreshold,
     historyMessageCount: publicConfig.defaults.historyMessageCount,
+    contextBudgetTokens:
+      publicConfig.defaults.contextBudgetTokens ??
+      DEFAULT_CONTEXT_BUDGET_TOKENS,
     sendMemory: publicConfig.defaults.sendMemory,
     enableInjectSystemPrompts: publicConfig.defaults.enableInjectSystemPrompts,
     template: publicConfig.defaults.template,
@@ -328,6 +337,49 @@ function isAllowedModel(
   return !!ref && publicConfig.allowedModels.includes(ref);
 }
 
+function applyDeploymentReasoningContext(
+  config: ModelConfig,
+  meta: ModelConfigMeta,
+  original: ModelConfig,
+  originalMeta: ModelConfigMeta | undefined,
+  deployment: PublicAppConfig,
+) {
+  if (!isOpenAIResponsesAdvancedModelConfig(config)) return;
+  const originalField = originalMeta?.reasoningContext;
+  // A bad value explicitly imported for this same model must still reach the
+  // request validator. Ordinary deployment defaults may come from another model.
+  if (
+    isGpt62Model(config.model) &&
+    fullModelRef(config) === fullModelRef(original) &&
+    (originalField?.source === "user_override" ||
+      originalField?.source === "conversation_override") &&
+    !isOpenAIResponsesReasoningContextSupported(
+      config.model,
+      original.reasoningContext,
+    )
+  ) {
+    config.reasoningContext = original.reasoningContext;
+    meta.reasoningContext = originalField;
+    return;
+  }
+  const source = meta.reasoningContext?.source;
+  const inherited =
+    source === "admin_forced" ||
+    source === "server_default" ||
+    source === "fallback";
+  if (!inherited) return;
+  const configured =
+    deployment.configuredReasoningContext ??
+    deployment.forced.reasoningContext ??
+    deployment.defaults.reasoningContext;
+  if (configured !== undefined) {
+    config.reasoningContext = getOpenAIResponsesDeploymentContext(
+      config.model,
+      configured,
+    );
+  }
+}
+
 export function applyPublicAppConfig(publicConfig: PublicAppConfig) {
   hasFetchedConfig = true;
 
@@ -360,7 +412,13 @@ export function applyPublicAppConfig(publicConfig: PublicAppConfig) {
         continue;
       }
 
-      if (fieldHasUserOverride(modelConfigMeta, field)) {
+      const fieldSource = modelConfigMeta[field]?.source;
+      if (
+        fieldHasUserOverride(modelConfigMeta, field) ||
+        (field === "historyMessageCount" &&
+          (fieldSource === "admin_forced" ||
+            fieldSource === "conversation_override"))
+      ) {
         continue;
       }
 
@@ -373,8 +431,9 @@ export function applyPublicAppConfig(publicConfig: PublicAppConfig) {
         modelConfigMeta[field] === undefined &&
         currentValue !== undefined &&
         codeDefault !== undefined &&
-        currentValue !== codeDefault &&
-        currentValue !== oldServerValue
+        (field === "historyMessageCount" || field === "contextBudgetTokens"
+          ? currentValue !== (oldServerValue ?? codeDefault)
+          : currentValue !== codeDefault && currentValue !== oldServerValue)
       ) {
         modelConfigMeta = {
           ...modelConfigMeta,
@@ -447,7 +506,13 @@ export function applyPublicAppConfig(publicConfig: PublicAppConfig) {
       configMeta: modelConfigMeta,
       defaults: publicConfig.reasoningEffortDefaults,
     });
-
+    applyDeploymentReasoningContext(
+      modelConfig,
+      modelConfigMeta,
+      state.modelConfig,
+      state.modelConfigMeta,
+      publicConfig,
+    );
     applyOpenAIResponsesModelConstraints(modelConfig);
 
     return {
@@ -488,7 +553,43 @@ export function applyPublicAppConfig(publicConfig: PublicAppConfig) {
           continue;
         }
 
-        if (!session.mask.syncGlobalConfig) {
+        if (
+          !session.mask.syncGlobalConfig &&
+          (field === "historyMessageCount" ||
+            field === "contextBudgetTokens" ||
+            field === "reasoningContext")
+        ) {
+          const source = modelConfigMeta[field]?.source;
+          if (
+            source === "user_override" ||
+            source === "conversation_override" ||
+            (field === "historyMessageCount" && source === "admin_forced")
+          )
+            continue;
+          const previousDefault =
+            (field === "reasoningContext"
+              ? oldSnapshot?.configuredReasoningContext
+              : undefined) ??
+            oldSnapshot?.defaults[field] ??
+            DEFAULT_CONFIG.modelConfig[field];
+          if (
+            !source &&
+            modelConfig[field] !== undefined &&
+            modelConfig[field] !== previousDefault &&
+            (field !== "reasoningContext" ||
+              modelConfig[field] !==
+                DEFAULT_CONFIG.modelConfig.reasoningContext)
+          ) {
+            modelConfigMeta = setFieldMeta(
+              modelConfigMeta,
+              field,
+              publicConfig,
+              "conversation_override",
+            );
+            continue;
+          }
+          // Inherited history preferences follow the current global settings.
+        } else if (!session.mask.syncGlobalConfig) {
           if (modelConfig[field] === undefined) {
             modelConfig = {
               ...modelConfig,
@@ -606,7 +707,13 @@ export function applyPublicAppConfig(publicConfig: PublicAppConfig) {
         configMeta: modelConfigMeta,
         defaults: publicConfig.reasoningEffortDefaults,
       });
-
+      applyDeploymentReasoningContext(
+        modelConfig,
+        modelConfigMeta,
+        session.mask.modelConfig,
+        session.mask.modelConfigMeta,
+        publicConfig,
+      );
       applyOpenAIResponsesModelConstraints(modelConfig);
 
       return {
@@ -863,13 +970,9 @@ export const useAccessStore = createPersistStore(
         },
       })
         .then((res) => res.json())
-        .then((res) => {
-          applyServerConfig(res);
-
-          return res;
-        })
         .then((res: DangerConfig) => {
-          console.log("[Config] got config from server", res);
+          applyServerConfig(res);
+          console.log("[Config] got config from server", res.configHash);
         })
         .catch(() => {
           console.error("[Config] failed to fetch config");

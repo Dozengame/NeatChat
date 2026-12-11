@@ -114,30 +114,60 @@ const INPUT_IMAGE_DETAILS = new Set(["low", "high", "original", "auto"]);
 const PROMPT_CACHE_MODES = new Set(["disabled", "implicit", "explicit"]);
 
 const OPENAI_PROVIDER_NAMES = new Set(["openai", "chatgpt"]);
-// Explicit profiles keep newly supported models out of unknown-model fallbacks.
-export const OPENAI_GPT_61_MODEL_CAPABILITIES = {
+const GPT_6_LIMITS = {
+  contextWindowTokens: 1_050_000,
+  maxInputTokens: 922_000,
+  maxOutputTokens: 128_000,
+} as const;
+const GPT_6_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+const GPT_6_EFFORTS_WITH_NONE = ["none", ...GPT_6_EFFORTS] as const;
+const GPT_6_CONTEXTS = ["auto", "current_turn", "all_turns"] as const;
+const GPT_6_BASE = {
+  ...GPT_6_LIMITS,
+  reasoningEfforts: GPT_6_EFFORTS,
+  reasoningContexts: GPT_6_CONTEXTS,
+  generation: "6",
+} as const;
+const GPT_62_BASE = {
+  ...GPT_6_BASE,
+  generation: "6.2",
+  // Omit explicit persisted-context modes until a model contract confirms them.
+  reasoningContexts: ["auto"],
+} as const;
+
+export const OPENAI_GPT_6_CAPABILITIES = {
+  "gpt-6-luna": {
+    ...GPT_6_BASE,
+    reasoningEfforts: GPT_6_EFFORTS_WITH_NONE,
+    knowledgeCutoff: "2026-05-18",
+  },
+  "gpt-6-sol": {
+    ...GPT_6_BASE,
+    reasoningEfforts: GPT_6_EFFORTS_WITH_NONE,
+    knowledgeCutoff: "2026-04-20",
+  },
+  "gpt-6-astra": { ...GPT_6_BASE, knowledgeCutoff: "2026-04-30" },
   "gpt-6.1-sol": {
-    reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
-    reasoningContexts: ["auto", "current_turn", "all_turns"],
-    contextWindowTokens: 1_050_000,
-    maxInputTokens: 922_000,
-    maxOutputTokens: 128_000,
+    ...GPT_6_BASE,
+    generation: "6.1",
     knowledgeCutoff: "2026-04-30",
   },
   "gpt-6.1-terra": {
-    reasoningEfforts: ["none", "low", "medium", "high", "xhigh", "max"],
-    // Only auto is enabled until explicit persisted-context modes are verified.
+    ...GPT_6_BASE,
+    generation: "6.1",
+    reasoningEfforts: GPT_6_EFFORTS_WITH_NONE,
     reasoningContexts: ["auto"],
-    contextWindowTokens: 1_050_000,
-    maxInputTokens: 922_000,
-    maxOutputTokens: 128_000,
     knowledgeCutoff: "2026-06-01",
   },
+  "gpt-6.2-sol": { ...GPT_62_BASE, knowledgeCutoff: "2026-06-01" },
+  "gpt-6.2-astra": { ...GPT_62_BASE, knowledgeCutoff: "2026-05-18" },
 } as const;
-
-export const OPENAI_GPT_61_MODELS = Object.keys(
-  OPENAI_GPT_61_MODEL_CAPABILITIES,
-) as Array<keyof typeof OPENAI_GPT_61_MODEL_CAPABILITIES>;
+export const OPENAI_GPT_6_MODELS = Object.keys(
+  OPENAI_GPT_6_CAPABILITIES,
+) as (keyof typeof OPENAI_GPT_6_CAPABILITIES)[];
+export const OPENAI_GPT_61_MODELS = OPENAI_GPT_6_MODELS.filter(
+  (model) => OPENAI_GPT_6_CAPABILITIES[model].generation === "6.1",
+);
 
 const OPENAI_GPT_56_MODEL_FAMILIES = new Set([
   "gpt-5.6",
@@ -145,12 +175,7 @@ const OPENAI_GPT_56_MODEL_FAMILIES = new Set([
   "gpt-5.6-terra",
   "gpt-5.6-luna",
 ]);
-const OPENAI_GPT_6_MODEL_FAMILIES = new Set([
-  "gpt-6-astra",
-  "gpt-6-sol",
-  "gpt-6-luna",
-  ...OPENAI_GPT_61_MODELS,
-]);
+const OPENAI_GPT_6_MODEL_FAMILIES = new Set<string>(OPENAI_GPT_6_MODELS);
 const OPENAI_GPT_5_STANDARD_MODEL_FAMILIES = new Set([
   "gpt-5",
   "gpt-5.1",
@@ -193,14 +218,15 @@ function getOpenAIModelFamily(model?: string) {
 
 export function getOpenAIResponsesModelCapabilities(model?: string) {
   const family = getOpenAIModelFamily(model);
-  return Object.prototype.hasOwnProperty.call(
-    OPENAI_GPT_61_MODEL_CAPABILITIES,
-    family,
-  )
-    ? OPENAI_GPT_61_MODEL_CAPABILITIES[
-        family as keyof typeof OPENAI_GPT_61_MODEL_CAPABILITIES
+  return Object.prototype.hasOwnProperty.call(OPENAI_GPT_6_CAPABILITIES, family)
+    ? OPENAI_GPT_6_CAPABILITIES[
+        family as keyof typeof OPENAI_GPT_6_CAPABILITIES
       ]
     : undefined;
+}
+
+export function isGpt62Model(model?: string) {
+  return getOpenAIResponsesModelCapabilities(model)?.generation === "6.2";
 }
 
 export function getOpenAIResponsesReasoningContexts(
@@ -224,6 +250,43 @@ export function isOpenAIResponsesReasoningContextSupported(
   );
 }
 
+/** Adapt deployment defaults to an actual target; explicit requests are checked separately. */
+export function getOpenAIResponsesDeploymentContext(
+  model: string | undefined,
+  configuredContext: OpenAIResponsesReasoningContext,
+): OpenAIResponsesReasoningContext {
+  return isGpt62Model(model) &&
+    !isOpenAIResponsesReasoningContextSupported(model, configuredContext)
+    ? "auto"
+    : configuredContext;
+}
+
+export function applyOpenAIResponsesContextOnModelChange(
+  config: {
+    model?: string;
+    providerName?: string;
+    reasoningContext?: OpenAIResponsesReasoningContext;
+  },
+  previousModel?: string,
+  previousProviderName?: string,
+  lockedContext?: OpenAIResponsesReasoningContext,
+) {
+  if (!isOpenAIResponsesAdvancedModelConfig(config)) return;
+  const sameSelection =
+    normalizeOpenAIModelName(config.model) ===
+      normalizeOpenAIModelName(previousModel) &&
+    (config.providerName ?? "OpenAI").toLowerCase() ===
+      (previousProviderName ?? "OpenAI").toLowerCase();
+  if (sameSelection) return;
+  const inherited = lockedContext ?? config.reasoningContext;
+  if (inherited !== undefined) {
+    config.reasoningContext = getOpenAIResponsesDeploymentContext(
+      config.model,
+      inherited,
+    );
+  }
+}
+
 export class OpenAIResponsesUnsupportedContextError extends Error {
   constructor() {
     super(
@@ -237,7 +300,9 @@ export function getOpenAIResponsesReasoningContextError(
   model: string | undefined,
   context: string | undefined,
 ) {
-  return getOpenAIResponsesModelCapabilities(model) &&
+  const profile = getOpenAIResponsesModelCapabilities(model);
+  return profile &&
+    profile.generation !== "6" &&
     !isOpenAIResponsesReasoningContextSupported(model, context)
     ? new OpenAIResponsesUnsupportedContextError().message
     : undefined;
@@ -378,12 +443,6 @@ export function getOpenAIResponsesReasoningEfforts(model?: string) {
   const capabilities = getOpenAIResponsesModelCapabilities(model);
   if (capabilities) return capabilities.reasoningEfforts;
   const family = getOpenAIModelFamily(model);
-  if (OPENAI_GPT_6_MODEL_FAMILIES.has(family)) {
-    return OPENAI_RESPONSES_REASONING_EFFORTS.filter(
-      (effort) =>
-        effort !== "minimal" && (family !== "gpt-6-astra" || effort !== "none"),
-    );
-  }
   if (OPENAI_GPT_56_MODEL_FAMILIES.has(family)) {
     return OPENAI_RESPONSES_REASONING_EFFORTS.filter(
       (effort) => effort !== "minimal",
@@ -418,6 +477,7 @@ export function getOpenAIResponsesReasoningEfforts(model?: string) {
 }
 
 function getOpenAIResponsesReasoningEffortFallback(model?: string) {
+  if (isGpt62Model(model)) return "medium";
   const supportedEfforts = getOpenAIResponsesReasoningEfforts(model);
   return supportedEfforts.some(
     (effort) => effort === OPENAI_RESPONSES_DEFAULT_REASONING_EFFORT,
@@ -622,7 +682,10 @@ export function applyConfiguredOpenAIResponsesReasoningEffortDefault(params: {
   // These known legacy choices have a fixed migration, not a server-default
   // replacement. Preserve the user's budget and provenance when correcting it.
   if (
-    getOpenAIResponsesModelCapabilities(params.config.model) &&
+    ["6.1", "6.2"].includes(
+      getOpenAIResponsesModelCapabilities(params.config.model)?.generation ??
+        "",
+    ) &&
     !currentEffortIsSupported &&
     (currentReasoningEffort === "none" || currentReasoningEffort === "minimal")
   ) {
@@ -632,7 +695,7 @@ export function applyConfiguredOpenAIResponsesReasoningEffortDefault(params: {
 
   const reasoningEffort =
     configuredReasoningEffort ??
-    (currentEffortIsSupported
+    (currentEffortIsSupported && !isGpt62Model(params.config.model)
       ? currentReasoningEffort
       : getOpenAIResponsesReasoningEffortFallback(params.config.model));
   if (!reasoningEffort) {
@@ -747,6 +810,7 @@ export function normalizeOpenAIResponsesReasoningEffort(
   model?: string,
 ) {
   if (isGpt6Model(model) && value === "minimal") return "low";
+  if (isGpt62Model(model) && value === "none") return "low";
   return isOpenAIResponsesReasoningEffortForModel(value, model)
     ? value
     : getOpenAIResponsesReasoningEffortFallback(model);
@@ -1051,7 +1115,8 @@ export function applyOpenAIResponsesModelConstraints(config: {
       config.reasoningMode,
     );
     // Keep an unsupported explicit context visible so the user can correct it.
-    if (!getOpenAIResponsesModelCapabilities(config.model)) {
+    const profile = getOpenAIResponsesModelCapabilities(config.model);
+    if (!profile || profile.generation === "6") {
       config.reasoningContext = parseOpenAIResponsesReasoningContext(
         config.reasoningContext,
       );
@@ -1091,13 +1156,6 @@ export function supportsOpenAIResponsesSampling(
   }
   const normalized = normalizeOpenAIModelName(model);
   const family = getOpenAIModelFamily(normalized);
-
-  if (OPENAI_GPT_6_MODEL_FAMILIES.has(family)) {
-    return (
-      family !== "gpt-6-astra" &&
-      normalizeOpenAIResponsesReasoningEffort(reasoningEffort, model) === "none"
-    );
-  }
 
   if (OPENAI_O_SERIES_REASONING_MODEL_FAMILIES.has(family)) {
     return false;

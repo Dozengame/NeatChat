@@ -1,4 +1,11 @@
-import type { ChatOptions, MultimodalContent } from "../types";
+import type {
+  ChatOptions,
+  MultimodalContent,
+  OpenAIResponsesContinuation,
+  OpenAIResponsesTraceMetadata,
+  RequestMessage,
+} from "../types";
+import { hash } from "@/app/utils/hmac";
 import type { ModelConfig } from "@/app/store";
 import type { ResponsesFunctionTool } from "./openai-responses-tools";
 import {
@@ -8,6 +15,9 @@ import {
   canReuseOpenAIResponsesHistory,
   clampOpenAIResponsesMaxOutputTokens,
   isOpenAIResponsesAdvancedModelConfig,
+  isGpt62Model,
+  isGpt6Model,
+  isOpenAIResponsesReasoningEffortForModel,
   isOpenAIResponsesReasoningModelConfig,
   isOpenAIResponsesTextVerbosityModelConfig,
   normalizeOpenAIResponsesReasoningEffort,
@@ -15,7 +25,6 @@ import {
   parseOpenAIResponsesPromptCacheMode,
   parseOpenAIResponsesReasoningContext,
   parseOpenAIResponsesReasoningMode,
-  OPENAI_RESPONSES_DEFAULT_REASONING_EFFORT,
   OPENAI_RESPONSES_PROMPT_CACHE_TTL,
   OPENAI_RESPONSES_DEFAULT_TEXT_VERBOSITY,
   supportsOpenAIResponsesSampling,
@@ -160,7 +169,7 @@ function toResponsesOutputContent(content: string | MultimodalContent[]) {
   ];
 }
 
-function summarizeCrossModelToolResults(
+export function summarizeCrossModelToolResults(
   message: ChatOptions["messages"][number],
 ) {
   const trace = message.openaiResponsesOutput;
@@ -300,8 +309,11 @@ function toResponsesInput(
   };
 }
 
-export function buildOpenAIResponsesPayload(params: {
+type BuildResponsesParams = {
   messages: ChatOptions["messages"];
+  historyScope?: string;
+  contextBudget?: number;
+  effortLocked?: boolean;
   modelConfig: ModelConfig;
   stream?: boolean;
   textVerbosity?: OpenAIResponsesTextVerbosity;
@@ -313,7 +325,174 @@ export function buildOpenAIResponsesPayload(params: {
   enableWebSearch?: boolean;
   webSearchMode?: OpenAIResponsesWebSearchMode;
   functionTools?: ResponsesFunctionTool[];
-}): ResponsesRequestPayload {
+};
+
+// The receipt describes the local prefix used to produce an assistant message.
+// It stays in chat storage; no receipt or local session identifier is sent upstream.
+export function finishOpenAIContinuation(
+  request: OpenAIResponsesContinuation,
+  content: RequestMessage["content"],
+  trace: OpenAIResponsesTraceMetadata,
+  contextTokens?: number,
+): OpenAIResponsesContinuation {
+  return {
+    ...request,
+    prefix: hash(
+      JSON.stringify([
+        request.prefix,
+        "assistant",
+        content,
+        trace.openaiResponsesOutput ?? null,
+        trace.openaiResponseId ?? null,
+        trace.openaiResponseStored === true,
+        request.baseEffort,
+        request.effort,
+      ]),
+    ),
+    ...(contextTokens !== undefined ? { contextTokens } : {}),
+  };
+}
+
+function buildVerifiedHistory(
+  params: BuildResponsesParams,
+  imageDetail?: OpenAIResponsesInputImageDetail,
+) {
+  const config = params.modelConfig;
+  const usesDeveloperInput = isGpt62Model(config.model);
+  const stable: string[] = [];
+  const turn: string[] = [];
+  const instructions: string[] = [];
+  for (const message of params.messages) {
+    if (message.role !== "system") continue;
+    const text = contentToText(message.content);
+    if (!text) continue;
+    instructions.push(text);
+    (message.openaiInstructionScope === "stable" ? stable : turn).push(text);
+  }
+  const developer = stable.join("\n\n");
+  const mode = parseOpenAIResponsesReasoningMode(config.reasoningMode);
+  const desired = normalizeOpenAIResponsesReasoningEffort(
+    config.reasoningEffort,
+    config.model,
+  );
+  const canUpdateEffort =
+    usesDeveloperInput && mode === "standard" && params.truncation !== "auto";
+  let prefix = hash(
+    JSON.stringify([
+      params.historyScope,
+      config.providerName?.toLowerCase() ?? "openai",
+      config.model,
+      usesDeveloperInput ? developer : instructions,
+      mode,
+      config.reasoningContext,
+      imageDetail,
+      params.textFormat,
+      params.textVerbosity ?? config.textVerbosity,
+      params.enableWebSearch,
+      params.webSearchMode,
+      params.functionTools ?? [],
+      params.effortLocked ?? false,
+      canUpdateEffort && !params.effortLocked ? null : desired,
+    ]),
+  );
+  const input: ResponsesInputItem[] = [];
+  if (usesDeveloperInput && developer) {
+    input.push({
+      role: "developer",
+      content: [{ type: "input_text", text: developer }],
+    });
+  }
+  let turnStart = input.length;
+  let baseEffort: OpenAIResponsesReasoningEffort | undefined;
+  let currentEffort: OpenAIResponsesReasoningEffort | undefined;
+  let stored: { id: string; end: number; contextTokens?: number } | undefined;
+  const applyEffort = (
+    original: OpenAIResponsesReasoningEffort,
+    effort: OpenAIResponsesReasoningEffort,
+  ) => {
+    baseEffort ??= original;
+    currentEffort ??= baseEffort;
+    if (canUpdateEffort && currentEffort !== effort) {
+      input.splice(turnStart, 0, {
+        type: "configuration_update",
+        reasoning: { effort },
+      });
+      currentEffort = effort;
+    }
+  };
+  for (const message of params.messages) {
+    if (message.role === "system") continue;
+    if (message.role === "user") {
+      const content = toResponsesInputContent(message.content, imageDetail);
+      prefix = hash(JSON.stringify([prefix, "user", content]));
+      if (content.length) input.push({ role: "user", content });
+      continue;
+    }
+    const saved = message.openaiContinuation;
+    // A legacy/rebuilt turn has no retained execution settings. Its local
+    // identity must stay the same when the next turn changes effort.
+    const original = saved?.baseEffort ?? "low";
+    const effort = saved?.effort ?? "low";
+    const candidate = finishOpenAIContinuation(
+      { prefix, baseEffort: original, effort },
+      message.content,
+      message,
+    );
+    const verified =
+      !!saved &&
+      saved.prefix === candidate.prefix &&
+      canReuseOpenAIResponsesHistory(message.model, config.model) &&
+      isOpenAIResponsesReasoningEffortForModel(original, config.model) &&
+      isOpenAIResponsesReasoningEffortForModel(effort, config.model);
+    prefix = candidate.prefix;
+    if (verified) applyEffort(original, effort);
+    if (verified && message.openaiResponsesOutput?.length) {
+      input.push(...(message.openaiResponsesOutput as ResponsesInputItem[]));
+    } else {
+      const text = [
+        contentToText(message.content),
+        summarizeCrossModelToolResults(message),
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      if (text)
+        input.push({
+          role: "assistant",
+          content: toResponsesOutputContent(text),
+        });
+    }
+    turnStart = input.length;
+    stored =
+      verified &&
+      params.store &&
+      message.openaiResponseStored &&
+      message.openaiResponseId &&
+      (params.contextBudget === undefined ||
+        (Number.isFinite(saved.contextTokens) && saved.contextTokens! > 0))
+        ? {
+            id: message.openaiResponseId,
+            end: turnStart,
+            contextTokens: saved.contextTokens,
+          }
+        : undefined;
+  }
+  applyEffort(desired, desired);
+  const selected = stored ? input.slice(stored.end) : input;
+  const scopedInstructions = usesDeveloperInput ? turn : instructions;
+  return {
+    input: selected.length ? selected : "",
+    instructions: scopedInstructions.join("\n\n") || undefined,
+    previousResponseId: stored?.id,
+    priorInputTokens: stored?.contextTokens,
+    continuation: {
+      prefix,
+      baseEffort: baseEffort ?? desired,
+      effort: desired,
+    },
+  };
+}
+
+export function prepareOpenAIResponsesRequest(params: BuildResponsesParams) {
   const supportsAdvancedFeatures = isOpenAIResponsesAdvancedModelConfig({
     model: params.modelConfig.model,
     providerName: params.modelConfig.providerName,
@@ -329,12 +508,23 @@ export function buildOpenAIResponsesPayload(params: {
   const inputImageDetail = supportsAdvancedFeatures
     ? parseOpenAIResponsesInputImageDetail(params.modelConfig.inputImageDetail)
     : undefined;
-  const { instructions, input, previousResponseId } = toResponsesInput(
-    params.messages,
-    params.store,
-    inputImageDetail,
-    params.modelConfig.model,
-  );
+  const verifiedInput =
+    supportsAdvancedFeatures &&
+    (isGpt62Model(params.modelConfig.model) ||
+      (isGpt6Model(params.modelConfig.model) &&
+        (params.historyScope !== undefined ||
+          Boolean(params.contextBudget) ||
+          params.messages.some((message) => message.openaiContinuation))))
+      ? buildVerifiedHistory(params, inputImageDetail)
+      : undefined;
+  const { instructions, input, previousResponseId } =
+    verifiedInput ??
+    toResponsesInput(
+      params.messages,
+      params.store,
+      inputImageDetail,
+      params.modelConfig.model,
+    );
   const payload: ResponsesRequestPayload = {
     input,
     instructions,
@@ -363,11 +553,12 @@ export function buildOpenAIResponsesPayload(params: {
       );
     }
     payload.reasoning = {
-      effort: normalizeOpenAIResponsesReasoningEffort(
-        params.modelConfig.reasoningEffort ||
-          OPENAI_RESPONSES_DEFAULT_REASONING_EFFORT,
-        params.modelConfig.model,
-      ) as OpenAIResponsesReasoningEffort,
+      effort:
+        verifiedInput?.continuation.baseEffort ??
+        (normalizeOpenAIResponsesReasoningEffort(
+          params.modelConfig.reasoningEffort,
+          params.modelConfig.model,
+        ) as OpenAIResponsesReasoningEffort),
       summary: params.reasoningSummary,
       ...(supportsAdvancedFeatures
         ? {
@@ -441,7 +632,7 @@ export function buildOpenAIResponsesPayload(params: {
     }
   }
 
-  return supportsAdvancedFeatures
+  const requestPayload = supportsAdvancedFeatures
     ? applyOpenAIResponsesPromptCachePolicy(payload, {
         mode: parseOpenAIResponsesPromptCacheMode(
           params.modelConfig.promptCacheMode,
@@ -449,4 +640,15 @@ export function buildOpenAIResponsesPayload(params: {
         key: params.modelConfig.promptCacheKey,
       })
     : payload;
+  return {
+    payload: requestPayload,
+    continuation: verifiedInput?.continuation,
+    priorInputTokens: verifiedInput?.priorInputTokens,
+  };
+}
+
+export function buildOpenAIResponsesPayload(
+  params: BuildResponsesParams,
+): ResponsesRequestPayload {
+  return prepareOpenAIResponsesRequest(params).payload;
 }

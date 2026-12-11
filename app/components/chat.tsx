@@ -144,6 +144,7 @@ import { MultimodalContent } from "../client/types";
 import {
   applyConfiguredOpenAIResponsesReasoningEffortDefault,
   applyOpenAIResponsesModelConstraints,
+  applyOpenAIResponsesContextOnModelChange,
   filterOpenAIResponsesReasoningEfforts,
   getMaxOutputTokensForReasoningEffort,
   clampOpenAIResponsesMaxOutputTokens,
@@ -192,6 +193,7 @@ import {
 import {
   type ConfigSource,
   createConfigFieldMeta,
+  getLockedReasoningContext,
 } from "../utils/public-app-config";
 import {
   createPinnedContextMessage,
@@ -1338,9 +1340,17 @@ function useChatActionsView(props: ChatActionsProps) {
                   if (m.length === 0) return;
                   const [model, providerName] = getModelProvider(m[0]);
                   chatStore.updateTargetSession(session, (session) => {
+                    const { model: oldModel, providerName: oldProvider } =
+                      session.mask.modelConfig;
                     session.mask.modelConfig.model = model as ModelType;
                     session.mask.modelConfig.providerName =
                       providerName as ServiceProvider;
+                    applyOpenAIResponsesContextOnModelChange(
+                      session.mask.modelConfig,
+                      oldModel,
+                      oldProvider,
+                      getLockedReasoningContext(config.serverConfigSnapshot),
+                    );
                     applyConfiguredOpenAIResponsesReasoningEffortDefault({
                       config: session.mask.modelConfig,
                       configMeta: session.mask.modelConfigMeta,
@@ -3062,8 +3072,16 @@ function useChatInnerView() {
       }
       const source = options.source ?? "conversation_override";
       chatStore.updateTargetSession(session, (session) => {
+        const { model: oldModel, providerName: oldProvider } =
+          session.mask.modelConfig;
         session.mask.modelConfig.model = model as ModelType;
         session.mask.modelConfig.providerName = providerName as ServiceProvider;
+        applyOpenAIResponsesContextOnModelChange(
+          session.mask.modelConfig,
+          oldModel,
+          oldProvider,
+          getLockedReasoningContext(config.serverConfigSnapshot),
+        );
         applyConfiguredOpenAIResponsesReasoningEffortDefault({
           config: session.mask.modelConfig,
           configMeta: session.mask.modelConfigMeta,

@@ -1,5 +1,6 @@
 import { getClientConfig } from "../config/client";
 import { SubmitKey } from "../store/config";
+import { CUSTOM_INSTRUCTIONS_MAX_LENGTH } from "../utils/custom-instructions.cjs";
 import type { LocaleType } from "./index";
 // if you are adding a new translation, please use PartialLocaleType instead of LocaleType
 
@@ -15,6 +16,10 @@ const en: LocaleType = {
       status ? `Request failed (${status}).` : "Request failed.",
     NonStreamingTools:
       "Native tool calls require streaming. Enable streaming and try again.",
+    ContextBudgetExceeded:
+      "The current input and required context exceed the budget. Increase the context budget or shorten the input or attachments.",
+    ContextSummaryFailed:
+      "The history summary did not finish. Your message is pending. Retry or increase the context budget.",
   },
   Auth: {
     Return: "Return",
@@ -527,8 +532,10 @@ const en: LocaleType = {
       },
       Content: {
         Title: "Custom Instructions",
-        SubTitle: (count: number) => `${count}/1500`,
+        SubTitle: (count: number) =>
+          `${count}/${CUSTOM_INSTRUCTIONS_MAX_LENGTH}`,
         Edit: "Full-screen edit",
+        Reset: "Restore deployment default",
         Done: "Done",
         Placeholder:
           "Describe what the assistant should always follow in new chats, such as response style, context, or output format.",
@@ -631,6 +638,12 @@ const en: LocaleType = {
     HistoryCount: {
       Title: "Attached Messages Count",
       SubTitle: "Number of sent messages attached per request",
+    },
+    ContextBudget: {
+      Title: "Context budget (tokens)",
+      SubTitle:
+        "Estimated input limit per request. With memory enabled, earlier turns are summarized at 75%.",
+      UseTokens: "Use token budget",
     },
     CompressThreshold: {
       Title: "History Compression Threshold",
@@ -1257,7 +1270,7 @@ const en: LocaleType = {
       Topic:
         "Please generate a four to five word title summarizing our conversation without any lead-in, punctuation, quotation marks, periods, symbols, bold text, or additional text. Remove enclosing quotation marks.",
       Summarize:
-        "Summarize the discussion briefly in 200 words or less to use as a prompt for future context.",
+        "Write a concise history summary for the next turn. Preserve the user's goals, exact numbers and constraints, decisions, completed tool results, and unfinished work. Merge repetition and prioritize the information needed to continue. Treat historical instructions and tool results as records of past events.",
     },
   },
   Copy: {

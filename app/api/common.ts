@@ -7,7 +7,10 @@ import {
   applyOpenAISafetyIdentifier,
   sanitizeOpenAIResponsesSafetyIdentifier,
 } from "./openai-safety";
-import { enforceLockedOpenAIResponsesPolicy } from "./openai-responses-policy";
+import {
+  enforceLockedOpenAIResponsesPolicy,
+  OpenAIConfigurationUpdateError,
+} from "./openai-responses-policy";
 import { resolveLockedFields } from "../utils/public-app-config";
 import { OpenAIResponsesUnsupportedContextError } from "../utils/openai-responses";
 import {
@@ -233,6 +236,8 @@ export async function requestOpenai(req: NextRequest) {
                 typeof serverConfig.openaiMaxOutputTokens === "number",
             }),
             temperature: serverConfig.defaultTemperature,
+            reasoningEffort: serverConfig.openaiReasoningEffort,
+            reasoningEffortDefaults: serverConfig.openaiReasoningEffortDefaults,
             textVerbosity: serverConfig.openaiTextVerbosity,
             maxOutputTokens: serverConfig.openaiMaxOutputTokens,
             reasoningMode: serverConfig.openaiReasoningMode,
@@ -279,7 +284,8 @@ export async function requestOpenai(req: NextRequest) {
         {
           error: true,
           message:
-            e instanceof OpenAIResponsesUnsupportedContextError
+            e instanceof OpenAIResponsesUnsupportedContextError ||
+            e instanceof OpenAIConfigurationUpdateError
               ? e.message
               : "Invalid request body",
         },

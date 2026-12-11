@@ -25,8 +25,25 @@ export interface MultimodalContent {
   };
 }
 
+export interface OpenAIResponsesContinuation {
+  prefix: string;
+  baseEffort: OpenAIChatReasoningEffort;
+  effort: OpenAIChatReasoningEffort;
+  contextTokens?: number;
+}
+
+export interface OpenAIResponsesTraceMetadata {
+  openaiResponseId?: string;
+  openaiResponseStored?: boolean;
+  openaiResponsesOutput?: unknown[];
+  openaiResponsesRecoveryPending?: boolean;
+  openaiContinuation?: OpenAIResponsesContinuation;
+}
+
 export interface RequestMessage {
   role: MessageRole;
+  openaiInstructionScope?: "stable" | "turn";
+  openaiContinuation?: OpenAIResponsesContinuation;
   model?: string;
   content: string | MultimodalContent[];
   openaiResponseId?: string;
@@ -67,6 +84,8 @@ export interface ChatOptions {
   messages: RequestMessage[];
   config: LLMConfig;
   allowTools?: boolean;
+  openaiContextBudget?: number;
+  openaiHistoryScope?: string;
   pluginIds?: string[];
   openaiResponsesRecoveryPending?: boolean;
 
@@ -74,22 +93,9 @@ export interface ChatOptions {
   onFinish: (
     message: string,
     responseRes: Response,
-    metadata?: {
-      openaiResponseId?: string;
-      openaiResponseStored?: boolean;
-      openaiResponsesOutput?: unknown[];
-      openaiResponsesRecoveryPending?: boolean;
-    },
+    metadata?: OpenAIResponsesTraceMetadata,
   ) => void;
-  onError?: (
-    err: Error,
-    metadata?: {
-      openaiResponseId?: string;
-      openaiResponseStored?: boolean;
-      openaiResponsesOutput?: unknown[];
-      openaiResponsesRecoveryPending?: boolean;
-    },
-  ) => void;
+  onError?: (err: Error, metadata?: OpenAIResponsesTraceMetadata) => void;
   onController?: (controller: AbortController) => void;
   onBeforeTool?: (tool: ChatMessageTool) => void;
   onAfterTool?: (tool: ChatMessageTool) => void;
