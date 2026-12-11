@@ -118,6 +118,16 @@
 }
 
 @media screen and (max-width: 600px) {
+  .context-budget-item {
+    align-items: stretch;
+    flex-direction: column;
+
+    input[type="number"] {
+      box-sizing: border-box;
+      width: 100%;
+    }
+  }
+
   .summary-model-item {
     align-items: stretch;
     flex-direction: column;

@@ -411,6 +411,61 @@ test("collects typed SSE output in index order when terminal output is omitted",
   ).toBe("");
 });
 
+test.each(["message", "function_call"])(
+  "preserves completed native items omitted by a partial %s terminal",
+  (terminalType) => {
+    const collector = createResponsesRoundCollector();
+    const reasoning = {
+      type: "reasoning",
+      id: "reasoning_item",
+      encrypted_content: "sealed",
+      summary: [],
+    };
+    const progress = {
+      type: "message",
+      id: "progress_item",
+      role: "assistant",
+      phase: "commentary",
+      content: [{ type: "output_text", text: "Checking" }],
+    };
+    const call = {
+      type: "function_call",
+      id: "function_item",
+      call_id: "check_call",
+      name: "check",
+      arguments: '{"value":"streamed"}',
+    };
+    [reasoning, progress, call].forEach((item, output_index) => {
+      collector.consume({
+        type: "response.output_item.done",
+        output_index,
+        item,
+      });
+    });
+    collector.consume({
+      type: "response.output_item.added",
+      output_index: 3,
+      item: { ...call, id: "unfinished_item", call_id: "unfinished_call" },
+    });
+    const terminalCall = { ...call, arguments: '{"value":"terminal"}' };
+    collector.consume({
+      type: "response.completed",
+      response: {
+        id: "response",
+        output: terminalType === "message" ? [progress] : [terminalCall],
+      },
+    });
+
+    const expectedCall = terminalType === "message" ? call : terminalCall;
+    expect(collector.complete()).toMatchObject({
+      id: "response",
+      output: [reasoning, progress, expectedCall],
+      calls: [expectedCall],
+      text: "",
+    });
+  },
+);
+
 test.each([false, true])(
   "replays the answer displayed by SSE when its item.done is missing (partial terminal output=%s)",
   async (partialTerminal) => {

@@ -458,7 +458,9 @@ export function createResponsesRoundCollector() {
         completedResponse.output.length
           ? (completedResponse.output as Record<string, unknown>[])
           : undefined;
-      const indexed = new Map<number, Record<string, unknown>>();
+      // A partial terminal output must not discard completed reasoning or tool
+      // items. Terminal versions still win for the items they do include.
+      const indexed = new Map<number, Record<string, unknown>>(doneItems);
       if (terminal) {
         terminal.forEach((item, position) => {
           const index =
@@ -475,8 +477,9 @@ export function createResponsesRoundCollector() {
           indexed.set(index, item);
         });
       } else {
-        for (const [index, item] of callItems) indexed.set(index, item);
-        for (const [index, item] of doneItems) indexed.set(index, item);
+        for (const [index, item] of callItems) {
+          if (!indexed.has(index)) indexed.set(index, item);
+        }
       }
       for (const [index, item] of messages) {
         const content = item.content.filter(Boolean);

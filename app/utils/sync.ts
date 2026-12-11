@@ -251,8 +251,42 @@ export function getLocalAppState() {
 
 export function setLocalAppState(appState: AppState) {
   const deployment = useAppConfig.getState().serverConfigSnapshot;
+  const liveChat = useChatStore.getState();
+  const liveSessions = new Map(
+    liveChat.sessions.map((session) => [session.id, session]),
+  );
+  if (liveChat.temporarySession) {
+    liveSessions.set(liveChat.temporarySession.id, liveChat.temporarySession);
+  }
+  // Sync/import already prefer local messages with the same ID. Keep their
+  // live identities for in-flight callbacks, while leaving the backup detached.
+  const restoreSession = (snapshot: ChatSession) => {
+    const current = liveSessions.get(snapshot.id);
+    if (!current) return snapshot;
+    const messages = new Map(
+      current.messages.map((message) => [message.id, message]),
+    );
+    Object.assign(current, {
+      ...snapshot,
+      messages: snapshot.messages.map(
+        (message) => messages.get(message.id) ?? message,
+      ),
+    });
+    return current;
+  };
+  const chat = cloneSyncState(appState[StoreKey.Chat]);
+  const restoredState = {
+    ...appState,
+    [StoreKey.Chat]: {
+      ...chat,
+      sessions: chat.sessions.map(restoreSession),
+      temporarySession: chat.temporarySession
+        ? restoreSession(chat.temporarySession)
+        : undefined,
+    },
+  };
   Object.entries(LocalStateSetters).forEach(([key, setter]) => {
-    setter(appState[key as keyof AppState]);
+    setter(restoredState[key as keyof AppState]);
   });
   if (deployment) applyPublicAppConfig(deployment);
 }

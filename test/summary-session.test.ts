@@ -14,6 +14,7 @@ import {
   useChatStore,
   type ChatSession,
 } from "../app/store/chat";
+import { assertOpenAIResponsesReasoningContext } from "../app/utils/openai-responses";
 
 function session(
   id: string,
@@ -151,6 +152,64 @@ describe("summarizeSession request config", () => {
     expect(compressionMessages).toContain("TARGET_MEMORY");
     expect(compressionMessages).not.toContain("CURRENT_MEMORY");
   });
+
+  test.each([
+    ["gpt-6.2-sol", "current_turn"],
+    ["gpt-6.2-astra", "current_turn"],
+    ["gpt-6.2-sol", "all_turns"],
+    ["gpt-6.1-terra", "current_turn"],
+    ["gpt-6-sol", "current_turn"],
+  ] as const)(
+    "adapts inherited %s/%s summary settings without changing the conversation",
+    async (summaryModel, context) => {
+      const allowedModels = ["gpt-6-luna@OpenAI", `${summaryModel}@OpenAI`];
+      useAppConfig.setState((state) => ({
+        serverConfigSnapshot: {
+          ...state.serverConfigSnapshot!,
+          allowedModels,
+          defaults: {
+            model: "gpt-6-luna",
+            providerName: ServiceProvider.OpenAI,
+          },
+          forced: { model: "gpt-6-luna", providerName: ServiceProvider.OpenAI },
+        },
+      }));
+      useAccessStore.setState({ allowedModels, defaultModel: "gpt-6-luna" });
+      const target = session("summary-context", {
+        model: "gpt-6-luna",
+        reasoningContext: context,
+        compressModel: summaryModel,
+        compressProviderName: ServiceProvider.OpenAI,
+        contextBudgetTokens: 0,
+      });
+      useChatStore.setState({
+        sessions: [target],
+        currentSessionIndex: 0,
+        temporarySession: undefined,
+      });
+      chat.mockImplementation((options) => {
+        assertOpenAIResponsesReasoningContext(
+          options.config.model,
+          options.config.reasoningContext,
+        );
+        options.onFinish("summary", { status: 200 });
+        return Promise.resolve();
+      });
+
+      await expect(
+        useChatStore.getState().summarizeSession(true, target),
+      ).resolves.toBeUndefined();
+      expect(chat).toHaveBeenCalledTimes(context === "all_turns" ? 1 : 2);
+      for (const [options] of chat.mock.calls) {
+        expect(options.config.model).toBe(summaryModel);
+        expect(options.config.reasoningContext).toBe(
+          summaryModel === "gpt-6-sol" ? context : "auto",
+        );
+      }
+      expect(target.mask.modelConfig.reasoningContext).toBe(context);
+      if (context !== "all_turns") expect(target.memoryPrompt).toBe("summary");
+    },
+  );
 
   test("keeps the non-OpenAI default output budget without enabling tools", async () => {
     useAppConfig.setState((state) => ({

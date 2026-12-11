@@ -392,9 +392,87 @@ describe("GPT-6 and Flare public configuration migration", () => {
         useChatStore
           .getState()
           .sessions.map((s) => s.mask.modelConfig.reasoningContext),
-      ).toEqual(["auto", "current_turn", "all_turns"]);
+      ).toEqual(["auto", locked ? "auto" : "current_turn", "all_turns"]);
     },
   );
+
+  test.each(["gpt-6.2-sol", "gpt-6.2-astra"])(
+    "replaces imported %s context overrides with the administrator lock",
+    (model) => {
+      const next = publicConfig();
+      next.allowedModels.push(`${model}@OpenAI`);
+      next.configuredReasoningContext = "auto";
+      next.forced.reasoningContext = "auto";
+      useAppConfig.setState({
+        modelConfig: { ...modelConfig(model), reasoningContext: "all_turns" },
+        modelConfigMeta: {
+          ...overrideMeta("user_override"),
+          reasoningContext: { source: "user_override", updatedAt: 1 },
+        },
+      });
+      const ordinary = session("imported", model);
+      ordinary.mask.modelConfig.reasoningContext = "current_turn";
+      ordinary.mask.modelConfigMeta.reasoningContext = {
+        source: "conversation_override",
+        updatedAt: 1,
+      };
+      useChatStore.setState({
+        sessions: [ordinary],
+        temporarySession: { ...ordinary, id: "temporary" },
+        currentSessionIndex: 0,
+      } as any);
+
+      for (let load = 0; load < 2; load++) {
+        applyPublicAppConfig(next);
+        const states = [
+          useAppConfig.getState(),
+          useChatStore.getState().sessions[0].mask,
+          useChatStore.getState().temporarySession!.mask,
+        ];
+        for (const state of states) {
+          expect(state.modelConfig.reasoningContext).toBe("auto");
+          expect(state.modelConfigMeta?.reasoningContext).toMatchObject({
+            source: "admin_forced",
+            locked: true,
+          });
+        }
+      }
+    },
+  );
+
+  test.each([
+    ["gpt-6.2-sol", "medium"],
+    ["gpt-6.2-astra", "high"],
+    ["GPT-6.2-SOL-2026-12-01", "medium"],
+  ])("locks %s to its own configured effort %s", (model, expected) => {
+    const next = publicConfig();
+    next.allowedModels.push(`${model}@OpenAI`);
+    next.lockedFields.push("reasoningEffort");
+    next.forced.reasoningEffort = "xhigh";
+    next.reasoningEffortDefaults!.models["gpt-6.2-astra"] = "high";
+    useAppConfig.setState({ modelConfig: modelConfig(model) });
+    const ordinary = session("selected", model);
+    useChatStore.setState({
+      sessions: [ordinary],
+      temporarySession: { ...ordinary, id: "temporary" },
+      currentSessionIndex: 0,
+    } as any);
+
+    applyPublicAppConfig(next);
+    const states = [
+      useAppConfig.getState(),
+      useChatStore.getState().sessions[0].mask,
+      useChatStore.getState().temporarySession!.mask,
+    ];
+    for (const state of states) {
+      expect(state.modelConfig.reasoningEffort).toBe(expected);
+      expect(state.modelConfig.max_output_tokens).toBe(75000);
+      expect(state.modelConfigMeta?.reasoningEffort).toMatchObject({
+        source: "admin_forced",
+        locked: true,
+      });
+    }
+  });
 
   test("inherits changing deployment budgets and preserves explicitly selected history counts", () => {
     const next = publicConfig();
