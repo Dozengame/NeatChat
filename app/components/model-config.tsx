@@ -17,6 +17,7 @@ import styles from "./model-config.module.scss";
 import { getModelProvider } from "../utils/model";
 import {
   applyOpenAIResponsesModelConstraints,
+  applyOpenAIResponsesContextOnModelChange,
   applyConfiguredOpenAIResponsesReasoningEffortDefault,
   filterOpenAIResponsesReasoningEfforts,
   getMaxOutputTokensForReasoningEffort,
@@ -51,6 +52,12 @@ import type {
   OpenAIResponsesTextVerbosity,
 } from "../utils/openai-responses";
 import { resolveSummaryRequestConfig } from "../utils/summary-request";
+import { getLockedReasoningContext } from "../utils/public-app-config";
+import {
+  DEFAULT_CONTEXT_BUDGET_TOKENS,
+  resolveOpenAIContextBudget,
+  supportsOpenAIContextBudget,
+} from "../utils/context-budget";
 
 const SOURCE_LABELS: Record<ConfigSource, string> = {
   admin_forced: Locale.Settings.GPT56Capabilities.ConfigSource.AdminForced,
@@ -289,6 +296,20 @@ function useModelConfigListView(props: {
     props.modelConfig.reasoningMode ?? "",
   );
   const reasoningContext = props.modelConfig.reasoningContext ?? "auto";
+  const deploymentBudget =
+    accessStore.serverConfigSnapshot?.defaults.contextBudgetTokens;
+  const contextBudget = resolveOpenAIContextBudget(
+    props.modelConfig,
+    modelConfigMeta,
+    deploymentBudget,
+  );
+  const canSwitchToBudget =
+    deploymentBudget !== 0 &&
+    supportsOpenAIContextBudget(props.modelConfig) &&
+    !isLocked("historyMessageCount") &&
+    !isLocked("contextBudgetTokens");
+  const usesFullHistory =
+    supportsAdvancedResponses && reasoningContext === "all_turns";
   const reasoningContextOptions = getOpenAIResponsesReasoningContexts(
     props.modelConfig.model,
   );
@@ -321,8 +342,15 @@ function useModelConfigListView(props: {
               e.currentTarget.value,
             );
             updateUnlocked(["model", "providerName"], (config) => {
+              const { model: oldModel, providerName: oldProvider } = config;
               config.model = ModalConfigValidator.model(model);
               config.providerName = providerName as ServiceProvider;
+              applyOpenAIResponsesContextOnModelChange(
+                config,
+                oldModel,
+                oldProvider,
+                getLockedReasoningContext(accessStore.serverConfigSnapshot),
+              );
               applyConfiguredOpenAIResponsesReasoningEffortDefault({
                 config,
                 configMeta: modelConfigMeta,
@@ -852,53 +880,110 @@ function useModelConfigListView(props: {
 
       {!isOpenAIImageGeneration && (
         <>
-          <ListItem
-            title={Locale.Settings.HistoryCount.Title}
-            subTitle={withSourceText(
-              Locale.Settings.HistoryCount.SubTitle,
-              "historyMessageCount",
-            )}
-          >
-            <InputRange
-              aria={Locale.Settings.HistoryCount.Title}
-              title={props.modelConfig.historyMessageCount.toString()}
-              value={props.modelConfig.historyMessageCount}
-              min="0"
-              max="64"
-              step="1"
-              disabled={isLocked("historyMessageCount")}
-              onChange={(e) => {
-                updateUnlocked(["historyMessageCount"], (config) => {
-                  config.historyMessageCount = e.target.valueAsNumber;
-                });
-              }}
-            />
-          </ListItem>
+          {contextBudget > 0 && (
+            <ListItem
+              title={Locale.Settings.ContextBudget.Title}
+              subTitle={withSourceText(
+                Locale.Settings.ContextBudget.SubTitle,
+                "contextBudgetTokens",
+              )}
+            >
+              <input
+                aria-label={Locale.Settings.ContextBudget.Title}
+                type="number"
+                min={1}
+                step={1}
+                key={contextBudget}
+                defaultValue={contextBudget}
+                disabled={isLocked("contextBudgetTokens")}
+                onBlur={(event) => {
+                  const input = event.currentTarget;
+                  const budget = input.valueAsNumber;
+                  if (!Number.isSafeInteger(budget) || budget < 1) {
+                    input.value = String(contextBudget);
+                    return;
+                  }
+                  if (budget !== contextBudget) {
+                    updateUnlocked(["contextBudgetTokens"], (config) => {
+                      config.contextBudgetTokens = budget;
+                    });
+                  }
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") event.currentTarget.blur();
+                }}
+              />
+            </ListItem>
+          )}
+          {contextBudget === 0 && !usesFullHistory && (
+            <>
+              <ListItem
+                title={Locale.Settings.HistoryCount.Title}
+                subTitle={withSourceText(
+                  Locale.Settings.HistoryCount.SubTitle,
+                  "historyMessageCount",
+                )}
+              >
+                <InputRange
+                  aria={Locale.Settings.HistoryCount.Title}
+                  title={props.modelConfig.historyMessageCount.toString()}
+                  value={props.modelConfig.historyMessageCount}
+                  min="0"
+                  max="64"
+                  step="1"
+                  disabled={isLocked("historyMessageCount")}
+                  onChange={(e) => {
+                    updateUnlocked(["historyMessageCount"], (config) => {
+                      config.historyMessageCount = e.target.valueAsNumber;
+                    });
+                  }}
+                />
+              </ListItem>
+              {canSwitchToBudget && (
+                <ListItem title={Locale.Settings.ContextBudget.Title}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      updateUnlocked(["contextBudgetTokens"], (config) => {
+                        config.contextBudgetTokens =
+                          deploymentBudget ?? DEFAULT_CONTEXT_BUDGET_TOKENS;
+                      });
+                    }}
+                  >
+                    {Locale.Settings.ContextBudget.UseTokens}
+                  </button>
+                </ListItem>
+              )}
 
-          <ListItem
-            title={Locale.Settings.CompressThreshold.Title}
-            subTitle={withSourceText(
-              Locale.Settings.CompressThreshold.SubTitle,
-              "compressMessageLengthThreshold",
-            )}
-          >
-            <input
-              aria-label={Locale.Settings.CompressThreshold.Title}
-              type="number"
-              min={500}
-              max={4000}
-              value={props.modelConfig.compressMessageLengthThreshold}
-              disabled={isLocked("compressMessageLengthThreshold")}
-              onChange={(e) => {
-                updateUnlocked(["compressMessageLengthThreshold"], (config) => {
-                  config.compressMessageLengthThreshold =
-                    ModalConfigValidator.compressMessageLengthThreshold(
-                      e.currentTarget.valueAsNumber,
+              <ListItem
+                title={Locale.Settings.CompressThreshold.Title}
+                subTitle={withSourceText(
+                  Locale.Settings.CompressThreshold.SubTitle,
+                  "compressMessageLengthThreshold",
+                )}
+              >
+                <input
+                  aria-label={Locale.Settings.CompressThreshold.Title}
+                  type="number"
+                  min={500}
+                  max={4000}
+                  value={props.modelConfig.compressMessageLengthThreshold}
+                  disabled={isLocked("compressMessageLengthThreshold")}
+                  onChange={(e) => {
+                    updateUnlocked(
+                      ["compressMessageLengthThreshold"],
+                      (config) => {
+                        config.compressMessageLengthThreshold =
+                          ModalConfigValidator.compressMessageLengthThreshold(
+                            e.currentTarget.valueAsNumber,
+                          );
+                      },
                     );
-                });
-              }}
-            />
-          </ListItem>
+                  }}
+                />
+              </ListItem>
+            </>
+          )}
 
           <ListItem
             title={Locale.Memory.Title}

@@ -133,6 +133,57 @@ function Harness(props: {
 }
 
 describe("Summary Model settings", () => {
+  test("ordinary GPT-6 chat exposes the token budget and keeps the summary model selectable", () => {
+    const markOverride = jest.fn();
+    render(
+      <Harness
+        markOverride={markOverride}
+        clearOverride={jest.fn()}
+        initialConfig={{ model: "gpt-6-luna" }}
+      />,
+    );
+    const budget = screen.getByLabelText(Locale.Settings.ContextBudget.Title);
+    expect(budget).toHaveValue(16384);
+    expect(
+      screen.queryByLabelText(Locale.Settings.HistoryCount.Title),
+    ).toBeNull();
+    expect(
+      screen.queryByLabelText(Locale.Settings.CompressThreshold.Title),
+    ).toBeNull();
+    expect(
+      screen.getByLabelText(Locale.Settings.CompressModel.Title),
+    ).toBeInTheDocument();
+    fireEvent.change(budget, { target: { value: "24000" } });
+    fireEvent.blur(budget);
+    expect(markOverride).toHaveBeenCalledWith(["contextBudgetTokens"]);
+    expect(
+      screen.getByLabelText(Locale.Settings.ContextBudget.Title),
+    ).toHaveValue(24000);
+  });
+
+  test("a saved zero history count is retained and offers an explicit switch", () => {
+    const markOverride = jest.fn();
+    render(
+      <Harness
+        markOverride={markOverride}
+        clearOverride={jest.fn()}
+        initialConfig={{ model: "gpt-6-luna", historyMessageCount: 0 }}
+      />,
+    );
+    expect(
+      screen.getByLabelText(Locale.Settings.HistoryCount.Title),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByLabelText(Locale.Settings.ContextBudget.Title),
+    ).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: Locale.Settings.ContextBudget.UseTokens,
+      }),
+    );
+    expect(markOverride).toHaveBeenCalledWith(["contextBudgetTokens"]);
+  });
+
   beforeEach(() => {
     useAppConfig.setState({
       modelConfig: {

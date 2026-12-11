@@ -293,7 +293,7 @@ describe("summarizeSession request config", () => {
     }
   });
 
-  test("trims compression history against the resolved Summary model budget", async () => {
+  test("commits only the oldest covered prefix when the legacy summary request is bounded", async () => {
     useAppConfig.setState((state) => ({
       serverConfigSnapshot: {
         ...state.serverConfigSnapshot!,
@@ -324,11 +324,20 @@ describe("summarizeSession request config", () => {
     expect(chat).toHaveBeenCalledTimes(2);
     const compressionMessages = chat.mock.calls[1][0].messages;
     expect(compressionMessages.map((message: any) => message.id)).toEqual([
-      "history-4",
-      "history-5",
+      "history-0",
+      "history-1",
       "summary-session-id",
     ]);
     expect(chat.mock.calls[1][0].config.max_output_tokens).toBe(100);
+    chat.mock.calls[1][0].onFinish("The first exchange.", { status: 200 });
+    expect(targetSession.lastSummarizeIndex).toBe(2);
+    await useChatStore.getState().summarizeSession(false, targetSession);
+    expect(chat.mock.calls.at(-1)![0].messages.map((m: any) => m.id)).toEqual([
+      undefined,
+      "history-2",
+      "history-3",
+      "summary-session-id",
+    ]);
   });
 
   test("treats a zero Summary max output value as an unset budget", async () => {

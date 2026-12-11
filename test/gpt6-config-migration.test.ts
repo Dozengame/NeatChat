@@ -346,6 +346,106 @@ describe("GPT-6 and Flare public configuration migration", () => {
     expect(useAppConfig.getState().modelConfig.model).toBe("gpt-6-sol");
   });
 
+  test.each([true, false])(
+    "adapts deployed reasoning context for each selected model (locked=%s)",
+    (locked) => {
+      const next = publicConfig();
+      next.defaults.model = "gpt-6.2-astra";
+      next.defaults.reasoningContext = "auto";
+      next.configuredReasoningContext = "all_turns";
+      next.allowedModels.push(
+        "gpt-6.2-astra@OpenAI",
+        "gpt-6.2-sol@OpenAI",
+        "gpt-6.1-sol@OpenAI",
+        "gpt-6.1-terra@OpenAI",
+      );
+      if (locked) next.forced.reasoningContext = "auto";
+      else
+        next.lockedFields = next.lockedFields.filter(
+          (field) => field !== "reasoningContext",
+        );
+
+      useAppConfig.setState({ modelConfig: modelConfig("gpt-6.1-sol") });
+      const current = session("inherited", "gpt-6.2-sol");
+      current.mask.modelConfig.reasoningContext = "all_turns";
+      current.mask.modelConfigMeta.reasoningContext = {
+        source: "server_default",
+        updatedAt: 1,
+      };
+      const imported = session("explicit", "gpt-6.2-astra");
+      imported.mask.modelConfig.reasoningContext = "current_turn";
+      imported.mask.modelConfigMeta.reasoningContext = {
+        source: "conversation_override",
+        updatedAt: 1,
+      };
+      const previous = session("previous", "gpt-6.1-terra");
+      useChatStore.setState({
+        sessions: [current, imported, previous],
+        currentSessionIndex: 0,
+      } as any);
+      applyPublicAppConfig(next);
+      applyPublicAppConfig(next);
+      expect(useAppConfig.getState().modelConfig.reasoningContext).toBe(
+        "all_turns",
+      );
+      expect(
+        useChatStore
+          .getState()
+          .sessions.map((s) => s.mask.modelConfig.reasoningContext),
+      ).toEqual(["auto", "current_turn", "all_turns"]);
+    },
+  );
+
+  test("inherits changing deployment budgets and preserves explicitly selected history counts", () => {
+    const next = publicConfig();
+    next.defaults.historyMessageCount = 4;
+    next.defaults.contextBudgetTokens = 18000;
+    const ordinary = session("unchanged", "gpt-6-luna");
+    const custom = session("selected", "gpt-6-luna");
+    custom.mask.modelConfig.historyMessageCount = 0;
+    useChatStore.setState({
+      sessions: [ordinary, custom],
+      currentSessionIndex: 0,
+    } as any);
+    applyPublicAppConfig(next);
+    expect(useAppConfig.getState().modelConfig.contextBudgetTokens).toBe(18000);
+    const [inherited, selected] = useChatStore
+      .getState()
+      .sessions.map((s) => s.mask);
+    expect(inherited.modelConfigMeta?.historyMessageCount?.source).toBe(
+      "server_default",
+    );
+    expect(inherited.modelConfig.contextBudgetTokens).toBe(18000);
+    expect(selected.modelConfig.historyMessageCount).toBe(0);
+    expect(selected.modelConfigMeta?.historyMessageCount?.source).toBe(
+      "conversation_override",
+    );
+
+    const overridden = useAppConfig.getState();
+    useAppConfig.setState({
+      modelConfig: { ...overridden.modelConfig, contextBudgetTokens: 23000 },
+      modelConfigMeta: {
+        ...overridden.modelConfigMeta,
+        contextBudgetTokens: { source: "user_override", updatedAt: 1 },
+      },
+    });
+    next.defaults.contextBudgetTokens = 0;
+    applyPublicAppConfig(next);
+    expect(useAppConfig.getState().modelConfig.contextBudgetTokens).toBe(23000);
+    expect(
+      useAppConfig.getState().serverConfigSnapshot?.defaults
+        .contextBudgetTokens,
+    ).toBe(0);
+    next.defaults.contextBudgetTokens = 32000;
+    next.lockedFields.push("contextBudgetTokens");
+    applyPublicAppConfig(next);
+    expect(useAppConfig.getState().modelConfig.contextBudgetTokens).toBe(32000);
+    expect(
+      useChatStore.getState().sessions[0].mask.modelConfigMeta
+        ?.contextBudgetTokens?.source,
+    ).toBe("admin_forced");
+  });
+
   test.each(
     ["gpt-6.1-sol", "gpt-6.1-terra"].flatMap((model) =>
       [1, 2, 3].map((loads) => [model, loads] as const),
@@ -366,7 +466,7 @@ describe("GPT-6 and Flare public configuration migration", () => {
             updatedAt: Date.parse("2026-09-23T00:00:00Z"),
           },
         },
-        customInstructions: "Preserved global instructions",
+        customInstructionsOverride: "Preserved global instructions",
         enableCustomInstructions: false,
       });
       const ordinary = session("gpt61-ordinary", model);
@@ -414,7 +514,9 @@ describe("GPT-6 and Flare public configuration migration", () => {
           "preserved conversation instructions",
         );
         expect(chat.sessions[1].mask.modelConfig.model).toBe("gpt-6-luna");
-        expect(app.customInstructions).toBe("Preserved global instructions");
+        expect(app.customInstructionsOverride).toBe(
+          "Preserved global instructions",
+        );
         expect(app.enableCustomInstructions).toBe(false);
         expect(useAccessStore.getState().defaultModel).toBe("gpt-6-luna");
         expect(DEFAULT_CONFIG.modelConfig.model).toBe("gpt-6-luna");
@@ -431,7 +533,7 @@ describe("GPT-6 and Flare public configuration migration", () => {
         modelConfig: savedApp.modelConfig,
         modelConfigMeta: savedApp.modelConfigMeta,
         serverConfigSnapshot: savedApp.serverConfigSnapshot,
-        customInstructions: savedApp.customInstructions,
+        customInstructionsOverride: savedApp.customInstructionsOverride,
         enableCustomInstructions: savedApp.enableCustomInstructions,
       });
       useChatStore.setState({ sessions: savedChat.sessions });
