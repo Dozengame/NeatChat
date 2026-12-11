@@ -1,3 +1,9 @@
+import {
+  assertOpenAIContextBudget,
+  measureOpenAIReasoningTokens,
+  OpenAIContextBudgetError,
+} from "../app/utils/context-budget";
+import { hash } from "../app/utils/hmac";
 jest.mock("@fortaine/fetch-event-source", () => ({
   ...jest.requireActual("@fortaine/fetch-event-source"),
   fetchEventSource: jest.fn(),
@@ -698,3 +704,172 @@ test.each([true, false])(
     });
   },
 );
+
+const encrypted = (name: string) => ({
+  id: "reason_" + name,
+  type: "reasoning",
+  encrypted_content: name.padEnd(3108, "X"),
+});
+
+test.each([false, true])(
+  "uses only measured ciphertext on the wire and stores only the current tool rounds (store=%s)",
+  async (store) => {
+    const model = models[0];
+    const params = { store, contextBudget: 1_000 };
+    const initial = build(first, model, "low", params);
+    const oldOutput = [encrypted("old"), output[4]];
+    const oldCounts = measureOpenAIReasoningTokens(oldOutput, {
+      output_tokens_details: { reasoning_tokens: 17 },
+    });
+    const previous: RequestMessage = {
+      role: "assistant",
+      model,
+      content: "Done",
+      openaiResponseId: "old",
+      openaiResponseStored: store,
+      openaiResponsesOutput: oldOutput,
+    };
+    previous.openaiContinuation = finishOpenAIContinuation(
+      initial.continuation!,
+      previous.content,
+      previous,
+      110,
+      oldCounts,
+    );
+    const request = build([...first, previous, second], model, "low", params);
+    expect(request.reasoningTokenCounts).toEqual(store ? undefined : oldCounts);
+    expect(request.priorInputTokens).toBe(store ? 110 : undefined);
+    const call = {
+      type: "function_call",
+      id: "item",
+      call_id: "x",
+      name: "check",
+      arguments: "{}",
+    };
+    const toolOutput = [encrypted("tool"), call];
+    const finalOutput = [encrypted("final"), output[4]];
+    const toolUsage = {
+      input_tokens: 160,
+      output_tokens: 30,
+      output_tokens_details: { reasoning_tokens: 9 },
+    };
+    const finalUsage = { input_tokens: 230, output_tokens: 14 };
+    const sendRound = jest.fn();
+    for (const [id, items, usage] of [
+      ["tool", toolOutput, toolUsage],
+      ["final", finalOutput, finalUsage],
+    ] as const) {
+      const collector = createResponsesRoundCollector();
+      collector.consume({
+        type: "response.completed",
+        response: { id, output: items, usage },
+      });
+      sendRound.mockResolvedValueOnce(collector.complete());
+    }
+    const onError = jest.fn();
+    const onFinish = jest.fn();
+    const execute = jest.fn().mockResolvedValue("once");
+    await runOpenAIResponsesToolLoop({
+      initialPayload: request.payload,
+      contextBudget: params.contextBudget,
+      continuation: request.continuation,
+      reasoningTokenCounts: request.reasoningTokenCounts,
+      priorInputTokens: request.priorInputTokens,
+      controller: new AbortController(),
+      executors: { check: execute },
+      sendRound,
+      callbacks: { onFinish, onError },
+    });
+    expect(onError.mock.calls).toEqual([]);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(sendRound).toHaveBeenCalledTimes(2);
+    const secondPayload = sendRound.mock.calls[1][0];
+    if (store) {
+      expect(secondPayload.input).toEqual([
+        { type: "function_call_output", call_id: "x", output: "once" },
+      ]);
+      expect(secondPayload.previous_response_id).toBe("tool");
+    } else {
+      expect(() =>
+        assertOpenAIContextBudget(
+          secondPayload,
+          params.contextBudget,
+          undefined,
+          oldCounts,
+        ),
+      ).toThrow(OpenAIContextBudgetError);
+      expect(secondPayload.input).toEqual(
+        expect.arrayContaining([oldOutput[0], toolOutput[0]]),
+      );
+    }
+    expect(
+      onFinish.mock.calls[0][2].openaiContinuation.reasoningTokenCounts,
+    ).toEqual({
+      ...measureOpenAIReasoningTokens(toolOutput, toolUsage),
+      ...measureOpenAIReasoningTokens(finalOutput, finalUsage),
+    });
+  },
+);
+
+test("preserves pre-calibration receipts and never discounts missing or modified usage", () => {
+  const model = models[0];
+  const initial = build(first, model);
+  const chat: RequestMessage = {
+    role: "assistant",
+    model,
+    content: "Done",
+    openaiResponseId: "old",
+    openaiResponseStored: false,
+    openaiResponsesOutput: [encrypted("unmeasured"), output[4]],
+  };
+  const start = initial.continuation!;
+  // Persisted format of the first GPT-6.2 release, before usage was recorded.
+  chat.openaiContinuation = {
+    baseEffort: start.baseEffort,
+    effort: start.effort,
+    prefix: hash(
+      JSON.stringify([
+        start.prefix,
+        "assistant",
+        chat.content,
+        chat.openaiResponsesOutput,
+        chat.openaiResponseId,
+        false,
+        start.baseEffort,
+        start.effort,
+      ]),
+    ),
+  };
+  const noUsage = build([...first, chat, second], model);
+  expect(noUsage.payload.input).toEqual(
+    expect.arrayContaining(chat.openaiResponsesOutput!),
+  );
+  expect(noUsage.reasoningTokenCounts).toEqual({});
+  expect(() =>
+    assertOpenAIContextBudget(
+      noUsage.payload,
+      1000,
+      undefined,
+      noUsage.reasoningTokenCounts,
+    ),
+  ).toThrow(OpenAIContextBudgetError);
+  const measurements = measureOpenAIReasoningTokens(
+    chat.openaiResponsesOutput!,
+    { output_tokens: 19 },
+  );
+  chat.openaiContinuation = finishOpenAIContinuation(
+    start,
+    chat.content,
+    chat,
+    200,
+    measurements,
+  );
+  chat.openaiContinuation.reasoningTokenCounts = Object.fromEntries(
+    Object.keys(measurements).map((key) => [key, 1]),
+  );
+  const edited = build([...first, chat, second], model);
+  expect(edited.reasoningTokenCounts).toEqual({});
+  expect(JSON.stringify(edited.payload.input)).not.toContain(
+    "encrypted_content",
+  );
+});

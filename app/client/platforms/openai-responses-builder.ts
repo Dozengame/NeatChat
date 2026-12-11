@@ -6,6 +6,7 @@ import type {
   RequestMessage,
 } from "../types";
 import { hash } from "@/app/utils/hmac";
+import type { OpenAIReasoningTokenCounts } from "@/app/utils/context-budget";
 import type { ModelConfig } from "@/app/store";
 import type { ResponsesFunctionTool } from "./openai-responses-tools";
 import {
@@ -334,9 +335,16 @@ export function finishOpenAIContinuation(
   content: RequestMessage["content"],
   trace: OpenAIResponsesTraceMetadata,
   contextTokens?: number,
+  reasoningTokenCounts?: OpenAIReasoningTokenCounts,
 ): OpenAIResponsesContinuation {
+  // Older receipts hash exactly eight fields. Add the optional measurements
+  // only when present, so a pre-calibration prefix still verifies byte-for-byte.
+  const measurements = Object.entries(reasoningTokenCounts ?? {}).sort(
+    ([a], [b]) => a.localeCompare(b),
+  );
   return {
-    ...request,
+    baseEffort: request.baseEffort,
+    effort: request.effort,
     prefix: hash(
       JSON.stringify([
         request.prefix,
@@ -347,9 +355,11 @@ export function finishOpenAIContinuation(
         trace.openaiResponseStored === true,
         request.baseEffort,
         request.effort,
+        ...(measurements.length ? [measurements] : []),
       ]),
     ),
     ...(contextTokens !== undefined ? { contextTokens } : {}),
+    ...(measurements.length ? { reasoningTokenCounts } : {}),
   };
 }
 
@@ -406,6 +416,7 @@ function buildVerifiedHistory(
   let baseEffort: OpenAIResponsesReasoningEffort | undefined;
   let currentEffort: OpenAIResponsesReasoningEffort | undefined;
   let stored: { id: string; end: number; contextTokens?: number } | undefined;
+  const replayMeasurements: OpenAIReasoningTokenCounts = {};
   const applyEffort = (
     original: OpenAIResponsesReasoningEffort,
     effort: OpenAIResponsesReasoningEffort,
@@ -437,6 +448,8 @@ function buildVerifiedHistory(
       { prefix, baseEffort: original, effort },
       message.content,
       message,
+      undefined,
+      saved?.reasoningTokenCounts,
     );
     const verified =
       !!saved &&
@@ -448,6 +461,7 @@ function buildVerifiedHistory(
     if (verified) applyEffort(original, effort);
     if (verified && message.openaiResponsesOutput?.length) {
       input.push(...(message.openaiResponsesOutput as ResponsesInputItem[]));
+      Object.assign(replayMeasurements, saved.reasoningTokenCounts);
     } else {
       const text = [
         contentToText(message.content),
@@ -484,6 +498,9 @@ function buildVerifiedHistory(
     instructions: scopedInstructions.join("\n\n") || undefined,
     previousResponseId: stored?.id,
     priorInputTokens: stored?.contextTokens,
+    // A stored continuation sends only new input and already accounts for the
+    // provider's retained prefix via priorInputTokens.
+    reasoningTokenCounts: stored ? undefined : replayMeasurements,
     continuation: {
       prefix,
       baseEffort: baseEffort ?? desired,
@@ -644,6 +661,7 @@ export function prepareOpenAIResponsesRequest(params: BuildResponsesParams) {
     payload: requestPayload,
     continuation: verifiedInput?.continuation,
     priorInputTokens: verifiedInput?.priorInputTokens,
+    reasoningTokenCounts: verifiedInput?.reasoningTokenCounts,
   };
 }
 

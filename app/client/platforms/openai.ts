@@ -82,6 +82,7 @@ import {
 import {
   assertOpenAIContextBudget,
   estimateOpenAIContextTokens,
+  measureOpenAIReasoningTokens,
 } from "@/app/utils/context-budget";
 import { mergeLLMRequestConfig } from "../request-config";
 import {
@@ -554,6 +555,7 @@ export class ChatGPTApi implements LLMApi {
             initialPayload: requestPayload as ResponsesRequestPayload,
             continuation: preparedResponses?.continuation,
             priorInputTokens: preparedResponses?.priorInputTokens,
+            reasoningTokenCounts: preparedResponses?.reasoningTokenCounts,
             contextBudget: options.openaiContextBudget,
             executors: responsesFunctionExecutors,
             controller,
@@ -741,6 +743,7 @@ export class ChatGPTApi implements LLMApi {
               preparedResponses.payload,
               options.openaiContextBudget,
               preparedResponses.priorInputTokens,
+              preparedResponses.reasoningTokenCounts,
             )
           : 0;
         // make a fetch request
@@ -854,17 +857,25 @@ export class ChatGPTApi implements LLMApi {
               : undefined,
           };
           if (preparedResponses?.continuation) {
+            const reasoningTokenCounts = measureOpenAIReasoningTokens(
+              metadata.openaiResponsesOutput ?? [],
+              resJson?.usage,
+            );
             const contextTokens =
               getResponseContextTokens(resJson?.usage) ??
               (estimatedInput
                 ? estimatedInput +
-                  estimateOpenAIContextTokens(resJson?.output ?? message)
+                  estimateOpenAIContextTokens(
+                    resJson?.output ?? message,
+                    reasoningTokenCounts,
+                  )
                 : undefined);
             metadata.openaiContinuation = finishOpenAIContinuation(
               preparedResponses.continuation,
               message,
               metadata,
               contextTokens,
+              reasoningTokenCounts,
             );
           }
         }

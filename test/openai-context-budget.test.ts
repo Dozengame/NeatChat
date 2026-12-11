@@ -3,6 +3,7 @@ import {
   DEFAULT_CONTEXT_BUDGET_TOKENS,
   estimateOpenAIContextTokens,
   getEffectiveOpenAIInputBudget,
+  measureOpenAIReasoningTokens,
   OpenAIContextBudgetError,
   parseContextBudgetTokens,
   resolveOpenAIContextBudget,
@@ -90,6 +91,45 @@ test("counts image patches rather than the length of the base64 URL", () => {
       encrypted_content: "x".repeat(1000),
     }),
   ).toBeGreaterThanOrEqual(1000);
+});
+
+test("uses reported reasoning tokens only for previously measured, identical encrypted items", () => {
+  const item = { type: "reasoning", encrypted_content: "a".repeat(2788) };
+  const counts = measureOpenAIReasoningTokens([item], {
+    output_tokens: 24,
+    output_tokens_details: { reasoning_tokens: 17 },
+  });
+  const overhead = estimateOpenAIContextTokens({
+    ...item,
+    encrypted_content: "",
+  });
+  expect(estimateOpenAIContextTokens(item, counts)).toBe(overhead + 17);
+  expect(
+    estimateOpenAIContextTokens(
+      { ...item, encrypted_content: "b".repeat(2788) },
+      counts,
+    ),
+  ).toBe(overhead + 2788);
+  expect(
+    estimateOpenAIContextTokens(
+      item,
+      measureOpenAIReasoningTokens([item], { output_tokens: 24 }),
+    ),
+  ).toBe(overhead + 24);
+  expect(
+    estimateOpenAIContextTokens(
+      item,
+      measureOpenAIReasoningTokens([item], {
+        output_tokens_details: { reasoning_tokens: 0 },
+      }),
+    ),
+  ).toBe(overhead);
+  expect(measureOpenAIReasoningTokens([item], {})).toEqual({});
+  const payload = { model: "gpt-6-luna", input: [item] };
+  expect(assertOpenAIContextBudget(payload, 300, 0, counts)).toBeLessThan(300);
+  expect(() => assertOpenAIContextBudget(payload, 300, 300, counts)).toThrow(
+    OpenAIContextBudgetError,
+  );
 });
 
 test("final request check includes carried context, instructions, tool schemas, and image inputs", () => {

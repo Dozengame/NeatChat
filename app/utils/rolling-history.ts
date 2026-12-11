@@ -82,7 +82,13 @@ export function estimateHistoryMessage(
       visible + (results.length ? estimateOpenAIContextTokens(results) : 0)
     );
   }
-  return Math.max(visible, estimateOpenAIContextTokens(trace));
+  return Math.max(
+    visible,
+    estimateOpenAIContextTokens(
+      trace,
+      message.openaiContinuation?.reasoningTokenCounts,
+    ),
+  );
 }
 
 // Keep original positions even when failed exchanges are omitted from the request.

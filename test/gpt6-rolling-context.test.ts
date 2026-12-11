@@ -15,6 +15,7 @@ import {
   type ChatSession,
 } from "../app/store/chat";
 import { estimateHistoryMessage } from "../app/utils/rolling-history";
+import { measureOpenAIReasoningTokens } from "../app/utils/context-budget";
 
 const models = [
   "gpt-6-luna",
@@ -91,6 +92,66 @@ test.each(models)(
       .getMessagesWithMemory({ session });
     expect(messages).toEqual(session.messages);
     expect(provider).not.toHaveBeenCalled();
+  },
+);
+
+test.each(["gpt-6-luna", "gpt-6.2-sol"])(
+  "%s uses measured reasoning costs for ten short answers and still compacts long text",
+  async (model) => {
+    const session = fixture(model, 0);
+    const store = useChatStore.getState();
+    for (let i = 0; i < 10; i++) {
+      const size = i % 2 === 0 ? 2788 : 2892;
+      const measured = i % 2 === 0 ? 17 : 9;
+      const cipher = String(i).padEnd(size, "X");
+      const output = [
+        { type: "reasoning", encrypted_content: cipher, summary: [] },
+        {
+          type: "message",
+          role: "assistant",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: "OK" }],
+        },
+      ];
+      session.messages.push(
+        { id: "u" + i, role: "user", content: "Reply OK.", date: "" },
+        {
+          id: "a" + i,
+          role: "assistant",
+          model,
+          content: "OK",
+          date: "",
+          openaiResponsesOutput: output,
+          openaiContinuation: {
+            prefix: "fixture-" + i,
+            baseEffort: "xhigh",
+            effort: "xhigh",
+            contextTokens: 856,
+            reasoningTokenCounts: measureOpenAIReasoningTokens(output, {
+              output_tokens: measured + 3,
+              output_tokens_details: { reasoning_tokens: measured },
+            }),
+          },
+        } as ChatMessage,
+      );
+      await store.summarizeSession(false, session);
+      expect(await store.getMessagesWithMemory({ session })).toEqual(
+        session.messages,
+      );
+      expect(provider).not.toHaveBeenCalled();
+    }
+    expect(session.lastSummarizeIndex).toBe(0);
+    session.messages[0].content = "A".repeat(50000);
+    expect(estimate(session)).toBeGreaterThan(12288);
+    expect(estimate(session)).toBeLessThan(16384);
+    const { chat, started } = requestCapture();
+    await store.summarizeSession(false, session);
+    const summary = await started;
+    expect(chat).toHaveBeenCalledTimes(1);
+    summary.onFinish("The earlier exchange was about A.", {
+      status: 200,
+    } as Response);
+    expect(session.lastSummarizeIndex).toBeGreaterThan(0);
   },
 );
 

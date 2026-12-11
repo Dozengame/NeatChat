@@ -1,3 +1,9 @@
+import type { RequestMessage } from "../app/client/types";
+import {
+  assertOpenAIContextBudget,
+  measureOpenAIReasoningTokens,
+  OpenAIContextBudgetError,
+} from "../app/utils/context-budget";
 jest.mock("nanoid", () => ({ nanoid: () => "gpt6-tool-test-id" }));
 jest.mock("lodash-es/mapKeys", () => ({
   __esModule: true,
@@ -34,7 +40,10 @@ jest.mock("../app/utils/stream", () => ({
 }));
 
 import { ChatGPTApi } from "../app/client/platforms/openai";
-import { sendOpenAIResponsesSseRound } from "../app/client/platforms/openai-responses-tools";
+import {
+  createResponsesRoundCollector,
+  sendOpenAIResponsesSseRound,
+} from "../app/client/platforms/openai-responses-tools";
 import { ServiceProvider } from "../app/constant";
 import { useAccessStore } from "../app/store/access";
 import {
@@ -434,3 +443,113 @@ test("reports unverified Terra context through onError before sending a request"
   expect(sendRound).not.toHaveBeenCalled();
   expect(transportFetch).not.toHaveBeenCalled();
 });
+
+test.each([true, false])(
+  "10 short answers with real-size encrypted envelopes fit the selected budget (stream=%s)",
+  async (stream) => {
+    jest.clearAllMocks();
+    sendRound.mockReset();
+    const http = transportFetch as jest.Mock;
+    http.mockReset();
+    const model = "gpt-6.2-astra";
+    const config: ModelConfig = {
+      ...DEFAULT_CONFIG.modelConfig,
+      model,
+      providerName: ServiceProvider.OpenAI,
+      reasoningEffort: "low",
+      reasoningContext: "auto",
+      store: false,
+    };
+    useAppConfig.setState({ ...DEFAULT_CONFIG, modelConfig: config });
+    useAccessStore.setState({
+      useCustomConfig: false,
+      hideUserApiKey: true,
+      lockedFields: [],
+      serverConfigSnapshot: undefined,
+    });
+    const client = new ChatGPTApi();
+    const messages: RequestMessage[] = [];
+    const onError = jest.fn();
+    const configForRequest = { ...config, stream };
+    const budget = 16_384;
+    for (let index = 0; index < 10; index++) {
+      const length = [2788, 2892, 3108][index % 3];
+      const reasoningTokens = index === 0 ? 17 : 9;
+      const output = [
+        {
+          type: "reasoning",
+          id: "reason_" + index,
+          encrypted_content: ("rs" + index).padEnd(length, "A"),
+        },
+        {
+          type: "message",
+          role: "assistant",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: "42" }],
+        },
+      ];
+      const fixture = {
+        id: "r" + index,
+        status: "completed",
+        output,
+        usage: {
+          input_tokens: 120 + index * 40,
+          output_tokens: reasoningTokens + 2,
+          output_tokens_details: { reasoning_tokens: reasoningTokens },
+        },
+      };
+      if (stream) {
+        const collector = createResponsesRoundCollector();
+        collector.consume({ type: "response.completed", response: fixture });
+        sendRound.mockResolvedValueOnce(collector.complete());
+      } else {
+        http.mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          text: async () => JSON.stringify(fixture),
+        });
+      }
+      messages.push({ role: "user", content: "What is the result?" });
+      const onFinish = jest.fn();
+      await client.chat({
+        config: configForRequest,
+        messages,
+        openaiHistoryScope: "short",
+        openaiContextBudget: budget,
+        onError,
+        onFinish,
+      });
+      expect(onError.mock.calls).toEqual([]);
+      const [content, , metadata] = onFinish.mock.calls[0];
+      expect(content).toBe("42");
+      expect(metadata.openaiContinuation.reasoningTokenCounts).toEqual(
+        measureOpenAIReasoningTokens(output, fixture.usage),
+      );
+      messages.push({ role: "assistant", model, content, ...metadata });
+    }
+    const send = stream ? sendRound : http;
+    expect(send).toHaveBeenCalledTimes(10);
+    const lastPayload = stream
+      ? send.mock.calls[9][0].payload
+      : JSON.parse(send.mock.calls[9][1].body);
+    // The existing conservative fallback still rejects the same wire data if
+    // the gateway did not supply measurements for the historical responses.
+    expect(() => assertOpenAIContextBudget(lastPayload, budget)).toThrow(
+      OpenAIContextBudgetError,
+    );
+    await client.chat({
+      config: configForRequest,
+      messages: [...messages, { role: "user", content: "字".repeat(20_000) }],
+      openaiHistoryScope: "short",
+      openaiContextBudget: budget,
+      onError,
+      onFinish: jest.fn(),
+    });
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0].message).toContain(
+      Locale.Error.ContextBudgetExceeded,
+    );
+    expect(send).toHaveBeenCalledTimes(10);
+  },
+);

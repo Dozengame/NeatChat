@@ -1,3 +1,4 @@
+import type { OpenAIReasoningTokenCounts } from "../utils/context-budget";
 import type { ChatMessageTool } from "../store/chat";
 import type { ModelType } from "../store/config";
 import type { OpenAIChatReasoningEffort } from "../utils/openai-responses";
@@ -30,6 +31,7 @@ export interface OpenAIResponsesContinuation {
   baseEffort: OpenAIChatReasoningEffort;
   effort: OpenAIChatReasoningEffort;
   contextTokens?: number;
+  reasoningTokenCounts?: OpenAIReasoningTokenCounts;
 }
 
 export interface OpenAIResponsesTraceMetadata {

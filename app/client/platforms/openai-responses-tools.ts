@@ -6,6 +6,8 @@ import { finishOpenAIContinuation } from "./openai-responses-builder";
 import {
   assertOpenAIContextBudget,
   estimateOpenAIContextTokens,
+  measureOpenAIReasoningTokens,
+  type OpenAIReasoningTokenCounts,
   OpenAIContextBudgetError,
 } from "@/app/utils/context-budget";
 import {
@@ -63,6 +65,7 @@ export type ResponsesRoundResult = {
   text: string;
   response?: Response;
   contextTokens?: number;
+  reasoningTokenCounts?: OpenAIReasoningTokenCounts;
 };
 
 type ToolCallbacks = {
@@ -523,6 +526,10 @@ export function createResponsesRoundCollector() {
         calls,
         text: extractOpenAIResponsesText({ ...completedResponse, output }),
         contextTokens: getResponseContextTokens(completedResponse?.usage),
+        reasoningTokenCounts: measureOpenAIReasoningTokens(
+          output,
+          completedResponse?.usage,
+        ),
       };
     },
   };
@@ -824,6 +831,7 @@ export async function runOpenAIResponsesToolLoop(params: {
   continuation?: OpenAIResponsesContinuation;
   contextBudget?: number;
   priorInputTokens?: number;
+  reasoningTokenCounts?: OpenAIReasoningTokenCounts;
   executors: Record<string, PluginFunctionExecutor>;
   controller: AbortController;
   sendRound: (
@@ -852,6 +860,8 @@ export async function runOpenAIResponsesToolLoop(params: {
   let response: Response | undefined;
   let visibleText = "";
   let priorInputTokens = params.priorInputTokens;
+  let replayMeasurements = { ...params.reasoningTokenCounts };
+  const turnMeasurements: OpenAIReasoningTokenCounts = {};
   let activeCalls: ResponsesFunctionCall[] = [];
   let settled = false;
   const timeoutId =
@@ -935,14 +945,17 @@ export async function runOpenAIResponsesToolLoop(params: {
         payload,
         params.contextBudget,
         priorInputTokens,
+        replayMeasurements,
       );
       const round = await params.sendRound(payload, params.controller.signal);
+      Object.assign(turnMeasurements, round.reasoningTokenCounts);
       const contextTokens =
         round.contextTokens ??
         (estimatedInput
           ? estimatedInput +
             estimateOpenAIContextTokens(
               round.output.length ? round.output : round.text,
+              round.reasoningTokenCounts,
             )
           : undefined);
       if (params.controller.signal.aborted) {
@@ -980,6 +993,7 @@ export async function runOpenAIResponsesToolLoop(params: {
             answer,
             metadata,
             contextTokens,
+            turnMeasurements,
           );
         }
         finish(answer, metadata);
@@ -1023,6 +1037,7 @@ export async function runOpenAIResponsesToolLoop(params: {
           );
         }
         priorInputTokens = contextTokens;
+        replayMeasurements = {};
         payload = {
           ...params.initialPayload,
           previous_response_id: round.id,
@@ -1030,6 +1045,7 @@ export async function runOpenAIResponsesToolLoop(params: {
         };
       } else {
         statelessHistory.push(...round.output, ...outputs);
+        Object.assign(replayMeasurements, round.reasoningTokenCounts);
         payload = {
           ...params.initialPayload,
           input: [...statelessHistory],
