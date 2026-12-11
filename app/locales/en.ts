@@ -17,9 +17,11 @@ const en: LocaleType = {
     NonStreamingTools:
       "Native tool calls require streaming. Enable streaming and try again.",
     ContextBudgetExceeded:
-      "The current input and required context exceed the budget. Increase the context budget or shorten the input or attachments.",
+      "The current input and required context exceed the budget. Shorten the input or attachments; if the budget is locked, ask your administrator to adjust it.",
     ContextSummaryFailed:
-      "The history summary did not finish. Your message is pending. Retry or increase the context budget.",
+      "The history summary did not finish. Your message was not sent and the original chat is preserved. Retry; if this persists, check that the summary model is available.",
+    ContextSummaryInputExceeded:
+      "The history to summarize exceeds the summary model's input capacity. The original chat is preserved. Shorten earlier messages or choose another summary model and retry.",
   },
   Auth: {
     Return: "Return",
@@ -528,14 +530,20 @@ const en: LocaleType = {
       Enable: {
         Title: "Enable Custom Instructions",
         SubTitle:
-          "When enabled, future new chats will include these instructions",
+          "New chats use the instructions below. Existing conversations keep their original instructions",
       },
       Content: {
         Title: "Custom Instructions",
-        SubTitle: (count: number) =>
-          `${count}/${CUSTOM_INSTRUCTIONS_MAX_LENGTH}`,
+        SubTitle: (count: number, inheritsDefault: boolean) =>
+          `${
+            inheritsDefault
+              ? "Following administrator default"
+              : count === 0
+              ? "Personal setting: no instructions"
+              : "Using personal instructions"
+          } · ${count}/${CUSTOM_INSTRUCTIONS_MAX_LENGTH}`,
         Edit: "Full-screen edit",
-        Reset: "Restore deployment default",
+        Reset: "Restore default instructions",
         Done: "Done",
         Placeholder:
           "Describe what the assistant should always follow in new chats, such as response style, context, or output format.",
@@ -641,8 +649,14 @@ const en: LocaleType = {
     },
     ContextBudget: {
       Title: "Context budget (tokens)",
-      SubTitle:
-        "Estimated input limit per request. With memory enabled, earlier turns are summarized at 75%.",
+      SubTitle: (threshold: number, sendMemory: boolean) =>
+        `Includes instructions, attachments, and chat history. ${
+          sendMemory
+            ? `With history summaries enabled, older turns are compressed at about ${threshold.toLocaleString(
+                "en-US",
+              )} tokens (75%); the original chat is preserved`
+            : "History summaries are off; only recent complete exchanges within the budget are included"
+        }`,
       UseTokens: "Use token budget",
     },
     CompressThreshold: {

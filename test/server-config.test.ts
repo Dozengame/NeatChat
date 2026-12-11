@@ -33,6 +33,7 @@ import {
   supportsOpenAIResponsesStreaming,
   supportsOpenAIResponsesTextVerbosity,
   supportsOpenAIResponsesWebSearch,
+  type OpenAIResponsesReasoningEffort,
 } from "../app/utils/openai-responses";
 import { OPENAI_GPT_56_MODELS } from "../app/constant";
 import {
@@ -361,6 +362,54 @@ describe("OpenAI Responses config", () => {
     config.providerName = "Azure";
     applyConfiguredOpenAIResponsesReasoningEffortDefault({ config, defaults });
     expect(config.reasoningEffort).toBe("high");
+  });
+
+  test("resolves a locked GPT-6 effort again when switching models", () => {
+    const defaults = parseOpenAIResponsesReasoningEffortDefaults(
+      "*=medium;gpt-6-luna=xhigh;gpt-6.2-astra=high",
+    );
+    const config = {
+      model: "gpt-6-luna",
+      providerName: "OpenAI",
+      reasoningEffort: "xhigh" as OpenAIResponsesReasoningEffort,
+      max_output_tokens: 75000,
+    };
+    const configMeta = {
+      reasoningEffort: { source: "admin_forced" as const, locked: true },
+      max_output_tokens: { source: "user_override" as const },
+    };
+    for (const [model, expected] of [
+      ["gpt-6.2-sol", "medium"],
+      ["gpt-6.2-astra", "high"],
+      ["GPT-6.2-SOL-2026-12-01", "medium"],
+      ["gpt-6-luna", "xhigh"],
+    ]) {
+      config.model = model;
+      applyConfiguredOpenAIResponsesReasoningEffortDefault({
+        config,
+        configMeta,
+        defaults,
+      });
+      expect(config.reasoningEffort).toBe(expected);
+      expect(config.max_output_tokens).toBe(75000);
+      expect(configMeta.reasoningEffort).toEqual({
+        source: "admin_forced",
+        locked: true,
+      });
+    }
+    const scalar = parseOpenAIResponsesReasoningEffortDefaults("medium");
+    applyConfiguredOpenAIResponsesReasoningEffortDefault({
+      config,
+      configMeta,
+      defaults: scalar,
+    });
+    expect(config.reasoningEffort).toBe("medium");
+    config.model = "gpt-6.2-sol";
+    applyConfiguredOpenAIResponsesReasoningEffortDefault({
+      config,
+      configMeta,
+    });
+    expect(config.reasoningEffort).toBe("medium");
   });
 
   test("uses current pre-5.6 model constraints when switching away from GPT-5.6", () => {

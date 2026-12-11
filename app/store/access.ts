@@ -346,9 +346,10 @@ function applyDeploymentReasoningContext(
 ) {
   if (!isOpenAIResponsesAdvancedModelConfig(config)) return;
   const originalField = originalMeta?.reasoningContext;
-  // A bad value explicitly imported for this same model must still reach the
-  // request validator. Ordinary deployment defaults may come from another model.
+  // Preserve an invalid explicit import only while the administrator leaves
+  // this field editable; an active lock must replace the stale preference.
   if (
+    !isPublicConfigFieldLocked(deployment, "reasoningContext") &&
     isGpt62Model(config.model) &&
     fullModelRef(config) === fullModelRef(original) &&
     (originalField?.source === "user_override" ||

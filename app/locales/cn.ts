@@ -15,9 +15,11 @@ const cn = {
       status ? `请求失败（${status}）。` : "请求失败。",
     NonStreamingTools: "原生工具调用需要开启流式模式，请开启后重试。",
     ContextBudgetExceeded:
-      "本轮输入和必须保留的上下文超过预算。请提高上下文预算或缩短输入及附件。",
+      "本轮输入和必须保留的上下文超过预算。请缩短输入或附件；如预算已锁定，可联系管理员调整。",
     ContextSummaryFailed:
-      "历史摘要未完成，本轮消息尚未发送。请重试或提高上下文预算。",
+      "历史摘要未完成，本轮消息尚未发送，聊天原文已保留。请重试；如持续失败，可检查摘要模型是否可用。",
+    ContextSummaryInputExceeded:
+      "待压缩的历史超过摘要模型的输入容量，原文已保留。请缩短较早的消息或更换摘要模型后重试。",
   },
   Auth: {
     Return: "返回",
@@ -520,14 +522,20 @@ const cn = {
     CustomInstructions: {
       Enable: {
         Title: "启用自定义指令",
-        SubTitle: "开启后，之后新建的对话都会带上这段要求",
+        SubTitle: "开启后，新对话会使用下方指令；已开始的对话保持原指令",
       },
       Content: {
         Title: "自定义指令",
-        SubTitle: (count: number) =>
-          `${count}/${CUSTOM_INSTRUCTIONS_MAX_LENGTH}`,
+        SubTitle: (count: number, inheritsDefault: boolean) =>
+          `${
+            inheritsDefault
+              ? "跟随管理员默认"
+              : count === 0
+              ? "个人设置：不添加指令"
+              : "使用个人指令"
+          } · ${count}/${CUSTOM_INSTRUCTIONS_MAX_LENGTH}`,
         Edit: "全屏编辑",
-        Reset: "恢复部署默认指令",
+        Reset: "恢复默认指令",
         Done: "完成",
         Placeholder:
           "写下你希望助手在新对话中始终遵守的要求，例如回答风格、身份背景、输出格式。",
@@ -633,7 +641,14 @@ const cn = {
     },
     ContextBudget: {
       Title: "上下文预算（token）",
-      SubTitle: "每次请求的估算输入上限，启用记忆时达到 75% 会压缩较早的问答",
+      SubTitle: (threshold: number, sendMemory: boolean) =>
+        `包含指令、附件和聊天历史。${
+          sendMemory
+            ? `开启“历史摘要”后，约 ${threshold.toLocaleString(
+                "en-US",
+              )} token（75%）时压缩旧问答，聊天原文保留`
+            : "历史摘要已关闭，仅携带预算内的近期完整问答"
+        }`,
       UseTokens: "改用 token 预算",
     },
     CompressThreshold: {

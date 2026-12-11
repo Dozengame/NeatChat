@@ -2375,7 +2375,7 @@ function useChatInnerView() {
     if (!isCompactScreen) {
       inputRef.current?.focus();
     }
-    setAutoScroll(true);
+    scrollToBottom();
   };
 
   const onPromptSelect = (prompt: RenderPrompt) => {
