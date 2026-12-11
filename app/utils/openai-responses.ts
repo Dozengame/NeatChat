@@ -669,12 +669,23 @@ export function applyConfiguredOpenAIResponsesReasoningEffortDefault(params: {
     currentReasoningEffort,
     params.config.model,
   );
+  if (reasoningMeta?.locked || reasoningSource === "admin_forced") {
+    // GPT-6 proxy policy resolves a locked effort for the actual request model.
+    // A model switch must not keep the default model's previously forced value.
+    if (isGpt6Model(params.config.model) && configuredReasoningEffort) {
+      params.config.reasoningEffort = configuredReasoningEffort;
+      return {
+        reasoningEffortChanged:
+          currentReasoningEffort !== configuredReasoningEffort,
+        maxOutputTokensChanged: false,
+      };
+    }
+    return { reasoningEffortChanged: false, maxOutputTokensChanged: false };
+  }
   if (
-    reasoningMeta?.locked ||
-    reasoningSource === "admin_forced" ||
-    ((reasoningSource === "user_override" ||
+    (reasoningSource === "user_override" ||
       reasoningSource === "conversation_override") &&
-      currentEffortIsSupported)
+    currentEffortIsSupported
   ) {
     return { reasoningEffortChanged: false, maxOutputTokensChanged: false };
   }

@@ -55,6 +55,7 @@ import { resolveSummaryRequestConfig } from "../utils/summary-request";
 import { getLockedReasoningContext } from "../utils/public-app-config";
 import {
   DEFAULT_CONTEXT_BUDGET_TOKENS,
+  getEffectiveOpenAIInputBudget,
   resolveOpenAIContextBudget,
   supportsOpenAIContextBudget,
 } from "../utils/context-budget";
@@ -882,9 +883,19 @@ function useModelConfigListView(props: {
         <>
           {contextBudget > 0 && (
             <ListItem
+              className={styles["context-budget-item"]}
               title={Locale.Settings.ContextBudget.Title}
               subTitle={withSourceText(
-                Locale.Settings.ContextBudget.SubTitle,
+                Locale.Settings.ContextBudget.SubTitle(
+                  Math.floor(
+                    getEffectiveOpenAIInputBudget(
+                      props.modelConfig.model,
+                      props.modelConfig.max_output_tokens,
+                      contextBudget,
+                    ) * 0.75,
+                  ),
+                  props.modelConfig.sendMemory,
+                ),
                 "contextBudgetTokens",
               )}
             >
