@@ -16,6 +16,7 @@ import {
 } from "../app/store/chat";
 import { estimateHistoryMessage } from "../app/utils/rolling-history";
 import { measureOpenAIReasoningTokens } from "../app/utils/context-budget";
+import Locale from "../app/locales";
 
 const models = [
   "gpt-6-luna",
@@ -231,6 +232,101 @@ test("waits for compression over budget, then sends only summary and remaining f
     session.messages.slice(session.lastSummarizeIndex),
   );
   expect(next[1]?.role).toBe("user");
+});
+
+test.each(["gpt-6-luna", "gpt-6.2-sol"])(
+  "%s summarizes a completed exchange larger than the chat budget before continuing",
+  async (model) => {
+    const session = fixture(model, 1, 0);
+    session.messages[1].content = "长".repeat(12000);
+    session.memoryPrompt = "Uncovered legacy memory must not be restored.";
+    const original = session.messages.slice();
+    expect(estimate(session)).toBeGreaterThan(16384);
+    const { started } = requestCapture();
+    const prepared = useChatStore.getState().getMessagesWithMemory({
+      session,
+      pendingUserMessage: {
+        id: "next",
+        role: "user",
+        content: "Continue using quantity = 42.",
+        date: "",
+      },
+    });
+    const req = await started;
+    expect(req.messages.slice(0, -1)).toEqual(original);
+    req.onFinish("Keep quantity = 42.", { status: 200 } as Response);
+    const next = await prepared;
+    expect(next).toHaveLength(1);
+    expect(next[0].content).toContain("quantity = 42");
+    expect(session.lastSummarizeIndex).toBe(2);
+    expect(session.messages).toEqual(original);
+  },
+);
+
+test.each(["failure", "edit", "oversized-summary"] as const)(
+  "preserves the original oversized exchange after %s",
+  async (reason) => {
+    const session = fixture("gpt-6-luna", 1, 0);
+    session.messages[1].content = "长".repeat(12000);
+    const original = session.messages.slice();
+    const { started } = requestCapture();
+    const prepared = useChatStore.getState().getMessagesWithMemory({ session });
+    const rejected = expect(prepared).rejects.toThrow();
+    const req = await started;
+    if (reason === "failure") req.onError?.(new Error("unavailable"));
+    if (reason === "edit") session.messages[0].content = "Edited constraint";
+    req.onFinish(
+      reason === "oversized-summary"
+        ? "长".repeat(6000)
+        : "Keep quantity = 42.",
+      { status: 200 } as Response,
+    );
+    await rejected;
+    expect(session.lastSummarizeIndex).toBe(0);
+    expect(session.memoryPrompt).toBe("");
+    expect(session.messages).toEqual(original);
+  },
+);
+
+test("batches an imported history into contiguous complete exchanges within the summary model capacity", async () => {
+  const session = fixture("gpt-6-luna", 2, 0);
+  session.messages[1].content = "甲".repeat(300000);
+  session.messages[3].content = "乙".repeat(300000);
+  const original = session.messages.slice();
+  const chat = jest.fn(async (options: ChatOptions) => {
+    options.onFinish(`Summary ${chat.mock.calls.length}: quantity = 42.`, {
+      status: 200,
+    } as Response);
+  });
+  provider.mockReturnValue({ llm: { chat } });
+  const next = await useChatStore.getState().getMessagesWithMemory({ session });
+  expect(chat).toHaveBeenCalledTimes(2);
+  expect(chat.mock.calls[0][0].messages.slice(0, -1)).toEqual(
+    original.slice(0, 2),
+  );
+  expect(chat.mock.calls[1][0].messages[0].content).toContain("Summary 1");
+  expect(chat.mock.calls[1][0].messages.slice(1, -1)).toEqual(
+    original.slice(2),
+  );
+  expect(next).toHaveLength(1);
+  expect(next[0].content).toContain("Summary 2");
+  expect(session.lastSummarizeIndex).toBe(4);
+  expect(session.messages).toEqual(original);
+});
+
+test("keeps an exchange that exceeds the summary model capacity and reports the input limit without sending it", async () => {
+  const session = fixture("gpt-6-luna", 1, 0);
+  session.messages[1].content = "长".repeat(600000);
+  const original = session.messages.slice();
+  const { chat } = requestCapture();
+  expect(Locale.Error.ContextSummaryInputExceeded).toBeTruthy();
+  await expect(
+    useChatStore.getState().getMessagesWithMemory({ session }),
+  ).rejects.toThrow(Locale.Error.ContextSummaryInputExceeded);
+  expect(chat).not.toHaveBeenCalled();
+  expect(session.lastSummarizeIndex).toBe(0);
+  expect(session.memoryPrompt).toBe("");
+  expect(session.messages).toEqual(original);
 });
 
 test("with memory off sends whole recent turns and rejects oversized fixed input", async () => {

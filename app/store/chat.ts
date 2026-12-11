@@ -67,6 +67,7 @@ import {
   getOpenAIResponsesModelCapabilities,
   isGpt62Model,
   isOpenAIResponsesAdvancedModelConfig,
+  isOpenAIResponsesReasoningContextSupported,
   shouldEnableOpenAIResponsesWebSearch,
   shouldRequireOpenAIResponsesWebSearch,
 } from "../utils/openai-responses";
@@ -303,16 +304,28 @@ async function getSummaryClient(session: ChatSession) {
           .map((m) => `${m.name}@${m.provider?.providerName}`),
       ),
     });
+  const summaryConfig = {
+    ...session.mask.modelConfig,
+    model,
+    providerName,
+    reasoningEffort,
+    max_output_tokens,
+  };
+  // A summary is a new request: its inherited context mode must be supported
+  // by the summary model, without changing the conversation's own preference.
+  if (
+    isOpenAIResponsesAdvancedModelConfig(summaryConfig) &&
+    !isOpenAIResponsesReasoningContextSupported(
+      model,
+      summaryConfig.reasoningContext,
+    )
+  ) {
+    summaryConfig.reasoningContext = "auto";
+  }
   const { getClientApi } = await import("../client/api");
   return {
     api: getClientApi(providerName as ServiceProvider),
-    config: {
-      ...session.mask.modelConfig,
-      model,
-      providerName,
-      reasoningEffort,
-      max_output_tokens,
-    },
+    config: summaryConfig,
   };
 }
 
@@ -606,7 +619,8 @@ export const useChatStore = createPersistStore(
       if (summaryMessages.length === 0) return Promise.resolve(false);
       if (
         previousMemory &&
-        (start > clear || (client && oldCursor === 0 && clear === 0))
+        (start > clear ||
+          (maxSummaryTokens === undefined && oldCursor === 0 && clear === 0))
       ) {
         summaryMessages.unshift({
           role: "assistant",
@@ -753,6 +767,9 @@ export const useChatStore = createPersistStore(
         ? getSummaryCursor(session, true)
         : clear;
       let memoryText = session.memoryPrompt;
+      let summaryClient:
+        | Awaited<ReturnType<typeof getSummaryClient>>
+        | undefined;
       for (;;) {
         const memory =
           cursor > clear
@@ -797,7 +814,24 @@ export const useChatStore = createPersistStore(
         const { total, end } = planRollingHistory(turns, prefixTokens, limit);
         let completeThrough = end;
         let replacedTokens = prefixTokens - fixedTokens;
+        let exceedsSummaryInput = false;
         if (end !== undefined) {
+          summaryClient ??= await getSummaryClient(session);
+          const summaryCapabilities = isOpenAIResponsesAdvancedModelConfig(
+            summaryClient.config,
+          )
+            ? getOpenAIResponsesModelCapabilities(summaryClient.config.model)
+            : undefined;
+          // The source being compressed can exceed the ordinary chat budget.
+          // Bound it by the selected summary model, reserving its output. Keep
+          // the existing conservative limit for models without a known profile.
+          const summaryInputLimit = summaryCapabilities
+            ? getEffectiveOpenAIInputBudget(
+                summaryClient.config.model,
+                summaryClient.config.max_output_tokens,
+                summaryCapabilities.maxInputTokens,
+              )
+            : limit;
           // An imported long conversation may require more than one summary.
           // Each summary covers the oldest prefix that fits its own request.
           let summaryTokens =
@@ -810,7 +844,11 @@ export const useChatStore = createPersistStore(
               (n, msg) => n + estimateHistoryMessage(toSummaryMessage(msg)),
               0,
             );
-            if (summaryTokens > limit) break;
+            if (summaryTokens > summaryInputLimit) {
+              exceedsSummaryInput =
+                !!summaryCapabilities && completeThrough === undefined;
+              break;
+            }
             completeThrough = turn.end;
             replacedTokens += turn.tokens;
           }
@@ -822,13 +860,15 @@ export const useChatStore = createPersistStore(
                 session,
                 cursor,
                 completeThrough,
-                undefined,
+                summaryClient,
                 signal,
                 Math.min(Math.floor(limit / 2), replacedTokens - 1),
               );
         if (background) return [];
         if (total <= limit)
           return prefix.concat(turns.flatMap((turn) => turn.messages));
+        if (exceedsSummaryInput)
+          throw new Error(Locale.Error.ContextSummaryInputExceeded);
         if (!work || !(await work) || signal?.aborted)
           throw new Error(Locale.Error.ContextSummaryFailed);
         const live = findSummarySession(session.id);

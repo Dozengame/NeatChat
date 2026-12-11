@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, type ReactNode } from "react";
+import { useState, useEffect, useMemo, useRef, type ReactNode } from "react";
 
 import styles from "./settings.module.scss";
 
@@ -153,6 +153,21 @@ function useSettingsView() {
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [showCustomInstructionsModal, setShowCustomInstructionsModal] =
     useState(false);
+  const customInstructionsDialogRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!showCustomInstructionsModal) return;
+    const returnFocus =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    customInstructionsDialogRef.current
+      ?.querySelector<HTMLTextAreaElement>("textarea")
+      ?.focus({ preventScroll: true });
+    return () => {
+      if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
+    };
+  }, [showCustomInstructionsModal]);
   const config = useAppConfig();
   const updateConfig = config.update;
   const markModelConfigOverride = (fields: string[]) => {
@@ -222,6 +237,7 @@ function useSettingsView() {
   const customInstructionsDescription =
     Locale.Settings.CustomInstructions.Content.SubTitle(
       customInstructions.length,
+      config.customInstructionsOverride === null,
     );
   const [shouldShowPromptModal, setShowPromptModal] = useState(false);
 
@@ -1332,6 +1348,7 @@ function useSettingsView() {
                           onClick={() => setShowCustomInstructionsModal(true)}
                         />
                         <IconButton
+                          className={styles["custom-instructions-edit-button"]}
                           aria={
                             Locale.Settings.CustomInstructions.Content.Reset
                           }
@@ -1563,7 +1580,35 @@ function useSettingsView() {
         )}
 
         {showCustomInstructionsModal && (
-          <div className="modal-mask">
+          <div
+            className="modal-mask"
+            role="dialog"
+            aria-modal="true"
+            aria-label={Locale.Settings.CustomInstructions.Content.Title}
+            ref={customInstructionsDialogRef}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                setShowCustomInstructionsModal(false);
+                return;
+              }
+              if (event.key !== "Tab") return;
+              const controls =
+                event.currentTarget.querySelectorAll<HTMLElement>(
+                  "button:not(:disabled), textarea:not(:disabled)",
+                );
+              const first = controls[0];
+              const last = controls[controls.length - 1];
+              if (event.shiftKey && document.activeElement === first) {
+                event.preventDefault();
+                last?.focus();
+              } else if (!event.shiftKey && document.activeElement === last) {
+                event.preventDefault();
+                first?.focus();
+              }
+            }}
+          >
             <Modal
               title={Locale.Settings.CustomInstructions.Content.Title}
               defaultMax
