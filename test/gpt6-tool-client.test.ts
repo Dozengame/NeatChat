@@ -74,6 +74,8 @@ describe.each([
   "gpt-6-luna",
   "gpt-6.1-sol",
   "gpt-6.1-terra",
+  "gpt-6.2-astra",
+  "gpt-6.2-sol",
 ])(
   "%s client function tools, recovery, and non-streaming request boundaries",
   (model) => {
@@ -85,7 +87,9 @@ describe.each([
       stream: true,
       reasoningEffort: "medium" as const,
       reasoningContext:
-        model === "gpt-6.1-terra" ? ("auto" as const) : ("all_turns" as const),
+        model === "gpt-6.1-terra" || model.startsWith("gpt-6.2-")
+          ? ("auto" as const)
+          : ("all_turns" as const),
       promptCacheMode: "disabled" as const,
     });
 
@@ -367,19 +371,29 @@ describe.each([
 
         const recovery = sendRound.mock.calls[2][0].payload;
         expect(recovery.previous_response_id).toBeUndefined();
-        expect(recovery.input).toEqual([
-          {
-            role: "user",
-            content: [{ type: "input_text", text: "Save the note hello" }],
-          },
-          ...metadata.openaiResponsesOutput,
-          {
-            role: "user",
-            content: [
-              { type: "input_text", text: "Continue from the saved result" },
-            ],
-          },
-        ]);
+        if (model.startsWith("gpt-6.2-")) {
+          // Recovery disables function declarations after an interrupted call.
+          // An edited tool prefix uses the closed outcome as ordinary history.
+          expect(JSON.stringify(recovery.input)).toContain("saved-once");
+          expect(JSON.stringify(recovery.input)).not.toContain(
+            "opaque-reasoning",
+          );
+          expect(JSON.stringify(recovery.input)).not.toContain("function_call");
+        } else {
+          expect(recovery.input).toEqual([
+            {
+              role: "user",
+              content: [{ type: "input_text", text: "Save the note hello" }],
+            },
+            ...metadata.openaiResponsesOutput,
+            {
+              role: "user",
+              content: [
+                { type: "input_text", text: "Continue from the saved result" },
+              ],
+            },
+          ]);
+        }
         expect(recovery.tools).toBeUndefined();
         expect(mockGetAsTools).toHaveBeenCalledTimes(1);
         expect(executor).toHaveBeenCalledTimes(1);

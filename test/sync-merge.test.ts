@@ -45,6 +45,7 @@ jest.mock("../app/store/prompt", () => ({
 import { StoreKey } from "../app/constant";
 import { merge } from "../app/utils/merge";
 import { mergeAppState, mergeWithUpdate } from "../app/utils/sync";
+import { DEFAULT_CUSTOM_INSTRUCTIONS } from "../app/utils/custom-instructions.cjs";
 
 function chatSession(id: string, lastUpdate: number, messageIds: string[]) {
   return {
@@ -65,6 +66,85 @@ function chatSession(id: string, lastUpdate: number, messageIds: string[]) {
 }
 
 describe("sync state merge", () => {
+  test("restores a legacy zero history count without inheriting a newer device's budget preference", () => {
+    const local = {
+      [StoreKey.Config]: {
+        lastUpdateTime: 1,
+        modelConfig: { historyMessageCount: 4, contextBudgetTokens: 28000 },
+        modelConfigMeta: {
+          contextBudgetTokens: { source: "user_override", updatedAt: 1 },
+          historyMessageCount: { source: "server_default", updatedAt: 1 },
+        },
+      },
+    } as any;
+    const remote = {
+      [StoreKey.Config]: {
+        lastUpdateTime: 2,
+        modelConfig: { historyMessageCount: 0 },
+      },
+    } as any;
+    const restored = mergeAppState(local, remote)[StoreKey.Config];
+    expect(restored.modelConfig.historyMessageCount).toBe(0);
+    expect(restored.modelConfigMeta?.historyMessageCount?.source).toBe(
+      "user_override",
+    );
+    expect(restored.modelConfigMeta?.contextBudgetTokens?.source).toBe(
+      "server_default",
+    );
+    expect(restored.modelConfig.contextBudgetTokens).toBe(16384);
+  });
+
+  test.each([
+    [{ customInstructions: DEFAULT_CUSTOM_INSTRUCTIONS }, null],
+    [{ customInstructions: "my preference" }, "my preference"],
+    [{ customInstructions: "" }, ""],
+    [
+      { customInstructionsOverride: DEFAULT_CUSTOM_INSTRUCTIONS },
+      DEFAULT_CUSTOM_INSTRUCTIONS,
+    ],
+    [{ customInstructionsOverride: null }, null],
+  ])(
+    "restores the chosen preference against the local deployment",
+    (preference, expected) => {
+      const local = {
+        [StoreKey.Config]: {
+          lastUpdateTime: 1,
+          customInstructionsOverride: "local",
+          serverConfigSnapshot: {
+            defaults: { customInstructions: "local deployment" },
+          },
+        },
+        [StoreKey.Access]: {
+          lastUpdateTime: 1,
+          serverConfigSnapshot: { configHash: "local" },
+        },
+      } as any;
+      const remote = {
+        [StoreKey.Config]: {
+          lastUpdateTime: 2,
+          ...preference,
+          serverConfigSnapshot: {
+            defaults: { customInstructions: "remote deployment" },
+          },
+        },
+        [StoreKey.Access]: {
+          lastUpdateTime: 2,
+          serverConfigSnapshot: { configHash: "remote" },
+        },
+      } as any;
+      const merged = mergeAppState(local, remote);
+      expect(merged[StoreKey.Config].customInstructionsOverride).toBe(expected);
+      expect(merged[StoreKey.Config]).not.toHaveProperty("customInstructions");
+      expect(
+        merged[StoreKey.Config].serverConfigSnapshot?.defaults
+          .customInstructions,
+      ).toBe("local deployment");
+      expect(merged[StoreKey.Access].serverConfigSnapshot?.configHash).toBe(
+        "local",
+      );
+    },
+  );
+
   test("rejects prototype-pollution keys", () => {
     delete (Object.prototype as any).neatPolluted;
     const payload = JSON.parse(

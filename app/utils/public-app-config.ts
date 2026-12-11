@@ -58,6 +58,8 @@ export type PublicAppConfig = {
     service_tier?: string;
     stream?: boolean;
     historyMessageCount?: number;
+    contextBudgetTokens?: number;
+    customInstructions?: string;
     compressMessageLengthThreshold?: number;
     sendMemory?: boolean;
     enableInjectSystemPrompts?: boolean;
@@ -81,6 +83,7 @@ export type PublicAppConfig = {
   allowedModels: string[];
   reasoningEffortAllowlist?: OpenAIResponsesReasoningEffortAllowlist;
   reasoningEffortDefaults?: OpenAIResponsesReasoningEffortDefaults;
+  configuredReasoningContext?: OpenAIResponsesReasoningContext;
   lockedFields: string[];
   serverFlags: {
     needCode: boolean;
@@ -209,6 +212,12 @@ export function isPublicConfigFieldLocked(
   field: string,
 ) {
   return !!publicConfig?.lockedFields?.includes(field);
+}
+
+export function getLockedReasoningContext(config?: PublicAppConfig) {
+  return isPublicConfigFieldLocked(config, "reasoningContext")
+    ? config?.configuredReasoningContext ?? config?.forced.reasoningContext
+    : undefined;
 }
 
 export function resolveAllowedModelRef(params: {

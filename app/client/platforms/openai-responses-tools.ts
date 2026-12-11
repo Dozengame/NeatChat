@@ -1,3 +1,13 @@
+import type {
+  OpenAIResponsesContinuation,
+  OpenAIResponsesTraceMetadata,
+} from "../types";
+import { finishOpenAIContinuation } from "./openai-responses-builder";
+import {
+  assertOpenAIContextBudget,
+  estimateOpenAIContextTokens,
+  OpenAIContextBudgetError,
+} from "@/app/utils/context-budget";
 import {
   EventStreamContentType,
   fetchEventSource,
@@ -52,13 +62,7 @@ export type ResponsesRoundResult = {
   calls: ResponsesFunctionCall[];
   text: string;
   response?: Response;
-};
-
-type OpenAIResponsesTraceMetadata = {
-  openaiResponseId?: string;
-  openaiResponseStored?: boolean;
-  openaiResponsesOutput?: unknown[];
-  openaiResponsesRecoveryPending?: boolean;
+  contextTokens?: number;
 };
 
 type ToolCallbacks = {
@@ -140,6 +144,30 @@ export function hasPendingResponsesToolRecovery(
   );
 }
 
+/** Total rendered input plus generated output for a stored response chain. */
+export function getResponseContextTokens(usage?: {
+  input_tokens?: number;
+  output_tokens?: number;
+}): number | undefined {
+  if (
+    !usage ||
+    !Number.isSafeInteger(usage.input_tokens) ||
+    !Number.isSafeInteger(usage.output_tokens) ||
+    usage.input_tokens! < 0 ||
+    usage.output_tokens! < 0
+  )
+    return undefined;
+  return usage.input_tokens! + usage.output_tokens!;
+}
+
+export function presentOpenAIRequestError(error: Error) {
+  return error instanceof OpenAIContextBudgetError
+    ? new Error(
+        `${Locale.Error.ContextBudgetExceeded} (${error.estimate} / ${error.budget})`,
+      )
+    : error;
+}
+
 export function extractOpenAIResponsesText(response: any) {
   const outputText =
     typeof response?.output_text === "string"
@@ -147,7 +175,14 @@ export function extractOpenAIResponsesText(response: any) {
       : undefined;
   const parts: string[] = [];
   const citations = new Map<string, string>();
-  for (const output of response?.output ?? []) {
+  const outputItems = Array.isArray(response?.output) ? response.output : [];
+  const finalItems = outputItems.filter(
+    (item: any) => item?.phase === "final_answer",
+  );
+  const answers = finalItems.length
+    ? finalItems
+    : outputItems.filter((item: any) => item?.phase !== "commentary");
+  for (const output of answers) {
     if (!Array.isArray(output?.content)) continue;
     for (const content of output.content) {
       if (content?.type === "refusal" && content.refusal) {
@@ -165,7 +200,11 @@ export function extractOpenAIResponsesText(response: any) {
     }
   }
 
-  const text = parts.join("") || outputText || "";
+  const hasPhase = outputItems.some(
+    (item: any) =>
+      item?.phase === "commentary" || item?.phase === "final_answer",
+  );
+  const text = parts.join("") || (!hasPhase ? outputText : "") || "";
   if (citations.size === 0) return text;
 
   const sources = Array.from(citations.entries())
@@ -187,7 +226,59 @@ function isResponsesFunctionCall(
   );
 }
 
+type StreamedContentPart = {
+  type: string;
+  text?: string;
+  refusal?: string;
+  annotations?: unknown[];
+};
+type StreamedMessage = {
+  type: "message";
+  role: "assistant";
+  id?: string;
+  phase?: string;
+  status?: string;
+  content: StreamedContentPart[];
+};
+
+function setStreamedContentPart(
+  message: StreamedMessage,
+  index: number,
+  part: StreamedContentPart,
+) {
+  const previous = message.content[index];
+  message.content[index] = {
+    ...previous,
+    ...part,
+    ...(part.annotations?.length
+      ? { annotations: [...part.annotations] }
+      : previous?.annotations?.length
+      ? { annotations: previous.annotations }
+      : {}),
+  };
+}
+
+function mergeStreamedMessage(
+  previous: StreamedMessage | undefined,
+  item: StreamedMessage,
+): StreamedMessage {
+  const message = {
+    ...previous,
+    ...item,
+    content: previous?.content.slice() ?? [],
+  };
+  item.content?.forEach((part, index) => {
+    if (part) setStreamedContentPart(message, index, part);
+  });
+  return message;
+}
+
 export function createResponsesRoundCollector() {
+  const doneItems = new Map<number, Record<string, unknown>>();
+  const messages = new Map<number, StreamedMessage>();
+  const itemIndexes = new Map<string, number>();
+  let nextIndex = 0;
+  let activeMessageIndex: number | undefined;
   const callItems = new Map<number, Partial<ResponsesFunctionCall>>();
   let completedResponse: any;
   let incompleteResponse: any;
@@ -225,13 +316,87 @@ export function createResponsesRoundCollector() {
         );
       }
 
-      if (
-        event.type === "response.output_text.delta" ||
-        event.type === "response.refusal.delta"
-      ) {
-        return typeof event.delta === "string"
-          ? ({ kind: "text", delta: event.delta } as const)
-          : undefined;
+      const itemId = event.item_id ?? event.item?.id;
+      const isMessagePart =
+        typeof event.type === "string" &&
+        /^response\.(content_part|output_text|refusal)\./.test(event.type);
+      const knownIndex =
+        typeof itemId === "string" ? itemIndexes.get(itemId) : undefined;
+      const index =
+        Number.isInteger(event.output_index) && event.output_index >= 0
+          ? (event.output_index as number)
+          : knownIndex ??
+            (typeof itemId === "string"
+              ? nextIndex
+              : isMessagePart
+              ? activeMessageIndex ?? nextIndex
+              : undefined);
+      const outputIndex = index ?? NaN;
+      if (index !== undefined) {
+        if (typeof itemId === "string") itemIndexes.set(itemId, index);
+        nextIndex = Math.max(nextIndex, index + 1);
+        if (
+          event.item?.type === "message" &&
+          (event.type === "response.output_item.added" ||
+            event.type === "response.output_item.done")
+        ) {
+          messages.set(
+            index,
+            mergeStreamedMessage(messages.get(index), event.item),
+          );
+          activeMessageIndex =
+            event.type === "response.output_item.added" ? index : undefined;
+        }
+      }
+      if (isMessagePart && index !== undefined) {
+        const message =
+          messages.get(index) ??
+          ({
+            type: "message",
+            role: "assistant",
+            ...(itemId ? { id: itemId } : {}),
+            content: [],
+          } as StreamedMessage);
+        messages.set(index, message);
+        activeMessageIndex = index;
+        const partIndex =
+          Number.isInteger(event.content_index) && event.content_index >= 0
+            ? event.content_index
+            : 0;
+        if (event.type.startsWith("response.content_part.")) {
+          if (event.part && typeof event.part.type === "string")
+            setStreamedContentPart(message, partIndex, event.part);
+          return undefined;
+        }
+        const isRefusal = event.type.startsWith("response.refusal.");
+        const field = isRefusal ? "refusal" : "text";
+        const part = message.content[partIndex] ?? {
+          type: isRefusal ? "refusal" : "output_text",
+        };
+        message.content[partIndex] = part;
+        if (event.type === "response.output_text.annotation.added") {
+          if (event.annotation) {
+            const annotations = (part.annotations ??= []);
+            const position =
+              Number.isInteger(event.annotation_index) &&
+              event.annotation_index >= 0
+                ? event.annotation_index
+                : annotations.length;
+            annotations[position] = event.annotation;
+          }
+          return undefined;
+        }
+        if (event.type.endsWith(".done") && typeof event[field] === "string") {
+          part[field] = event[field];
+          return undefined;
+        }
+        if (event.type.endsWith(".delta") && typeof event.delta === "string") {
+          part[field] = (part[field] ?? "") + event.delta;
+          return {
+            kind: message.phase === "commentary" ? "commentary" : "text",
+            delta: event.delta,
+          } as const;
+        }
       }
 
       if (event.type === "response.reasoning_summary_text.delta") {
@@ -240,7 +405,6 @@ export function createResponsesRoundCollector() {
           : undefined;
       }
 
-      const outputIndex = Number(event.output_index);
       if (
         event.type === "response.output_item.added" &&
         Number.isInteger(outputIndex) &&
@@ -264,9 +428,12 @@ export function createResponsesRoundCollector() {
       } else if (
         event.type === "response.output_item.done" &&
         Number.isInteger(outputIndex) &&
-        event.item?.type === "function_call"
+        event.item &&
+        typeof event.item.type === "string"
       ) {
-        callItems.set(outputIndex, { ...event.item });
+        doneItems.set(outputIndex, { ...event.item });
+        if (event.item.type === "function_call")
+          callItems.set(outputIndex, { ...event.item });
       } else if (event.type === "response.completed" && event.response) {
         completedResponse = event.response;
       } else if (event.type === "response.incomplete" && event.response) {
@@ -281,11 +448,51 @@ export function createResponsesRoundCollector() {
         throw new Error("OpenAI Responses response was incomplete");
       }
 
-      const rawOutput = Array.isArray(completedResponse?.output)
-        ? (completedResponse.output as Record<string, unknown>[])
-        : Array.from(callItems.entries())
-            .sort(([left], [right]) => left - right)
-            .map(([, item]) => item as Record<string, unknown>);
+      // Some gateways supply only a terminal response ID. The same collected
+      // message used for display must then become the next turn's replay item.
+      const terminal =
+        Array.isArray(completedResponse?.output) &&
+        completedResponse.output.length
+          ? (completedResponse.output as Record<string, unknown>[])
+          : undefined;
+      const indexed = new Map<number, Record<string, unknown>>();
+      if (terminal) {
+        terminal.forEach((item, position) => {
+          const index =
+            typeof item.id === "string"
+              ? itemIndexes.get(item.id) ?? position
+              : position;
+          const captured = messages.get(index);
+          if (item.type === "message" && captured) {
+            messages.set(
+              index,
+              mergeStreamedMessage(captured, item as StreamedMessage),
+            );
+          }
+          indexed.set(index, item);
+        });
+      } else {
+        for (const [index, item] of callItems) indexed.set(index, item);
+        for (const [index, item] of doneItems) indexed.set(index, item);
+      }
+      for (const [index, item] of messages) {
+        const content = item.content.filter(Boolean);
+        if (
+          !content.length ||
+          (indexed.has(index) && indexed.get(index)?.type !== "message")
+        )
+          continue;
+        indexed.set(index, {
+          ...item,
+          content,
+          ...(completedResponse && item.status === "in_progress"
+            ? { status: "completed" }
+            : {}),
+        });
+      }
+      const rawOutput = Array.from(indexed.entries())
+        .sort(([left], [right]) => left - right)
+        .map(([, item]) => item);
       const callSignatures = new Map<string, string>();
       const output = rawOutput.filter((item) => {
         if (!isResponsesFunctionCall(item)) return true;
@@ -314,7 +521,8 @@ export function createResponsesRoundCollector() {
             : undefined,
         output,
         calls,
-        text: extractOpenAIResponsesText(completedResponse),
+        text: extractOpenAIResponsesText({ ...completedResponse, output }),
+        contextTokens: getResponseContextTokens(completedResponse?.usage),
       };
     },
   };
@@ -613,6 +821,9 @@ function normalizeInputToArray(input: ResponsesRequestPayload["input"]) {
 
 export async function runOpenAIResponsesToolLoop(params: {
   initialPayload: ResponsesRequestPayload;
+  continuation?: OpenAIResponsesContinuation;
+  contextBudget?: number;
+  priorInputTokens?: number;
   executors: Record<string, PluginFunctionExecutor>;
   controller: AbortController;
   sendRound: (
@@ -640,6 +851,7 @@ export async function runOpenAIResponsesToolLoop(params: {
   let toolRounds = 0;
   let response: Response | undefined;
   let visibleText = "";
+  let priorInputTokens = params.priorInputTokens;
   let activeCalls: ResponsesFunctionCall[] = [];
   let settled = false;
   const timeoutId =
@@ -719,7 +931,20 @@ export async function runOpenAIResponsesToolLoop(params: {
       if (params.controller.signal.aborted) {
         throw getAbortReason(params.controller.signal);
       }
+      const estimatedInput = assertOpenAIContextBudget(
+        payload,
+        params.contextBudget,
+        priorInputTokens,
+      );
       const round = await params.sendRound(payload, params.controller.signal);
+      const contextTokens =
+        round.contextTokens ??
+        (estimatedInput
+          ? estimatedInput +
+            estimateOpenAIContextTokens(
+              round.output.length ? round.output : round.text,
+            )
+          : undefined);
       if (params.controller.signal.aborted) {
         throw getAbortReason(params.controller.signal);
       }
@@ -743,11 +968,21 @@ export async function runOpenAIResponsesToolLoop(params: {
         if (params.initialPayload.store === true && !round.id) {
           throw new Error("Stored Responses completion is missing an ID");
         }
-        finish(round.text || visibleText, {
+        const answer = round.text || visibleText;
+        const metadata: OpenAIResponsesTraceMetadata = {
           openaiResponseId: round.id,
           openaiResponseStored: params.initialPayload.store === true,
           openaiResponsesOutput: trace,
-        });
+        };
+        if (params.continuation) {
+          metadata.openaiContinuation = finishOpenAIContinuation(
+            params.continuation,
+            answer,
+            metadata,
+            contextTokens,
+          );
+        }
+        finish(answer, metadata);
         if (timeoutId !== undefined) clearTimeout(timeoutId);
         return;
       }
@@ -787,6 +1022,7 @@ export async function runOpenAIResponsesToolLoop(params: {
             "Stored Responses tool continuation is missing an ID",
           );
         }
+        priorInputTokens = contextTokens;
         payload = {
           ...params.initialPayload,
           previous_response_id: round.id,
@@ -822,7 +1058,7 @@ export async function runOpenAIResponsesToolLoop(params: {
       if (timeoutId !== undefined) clearTimeout(timeoutId);
       return;
     }
-    fail(abortReason, metadata);
+    fail(presentOpenAIRequestError(abortReason), metadata);
   }
   if (timeoutId !== undefined) clearTimeout(timeoutId);
 }
@@ -839,6 +1075,7 @@ export async function sendOpenAIResponsesSseRound(params: {
   let response: Response | undefined;
   let visibleText = "";
   let hasOutputText = false;
+  let commentaryText = "";
   let isThinking = false;
   const timeoutId = setTimeout(() => {
     if (params.controller.signal.aborted) return;
@@ -866,6 +1103,11 @@ export async function sendOpenAIResponsesSseRound(params: {
         if (!message.data || message.data === "[DONE]") return;
         const display = collector.consume(JSON.parse(message.data));
         if (!display) return;
+        if (display.kind === "commentary") {
+          commentaryText += display.delta;
+          if (!hasOutputText) params.onUpdate?.(commentaryText, display.delta);
+          return;
+        }
         if (display.kind === "reasoning") {
           if (!isThinking) {
             isThinking = true;
@@ -899,7 +1141,11 @@ export async function sendOpenAIResponsesSseRound(params: {
       visibleText = round.text;
       params.onUpdate?.(visibleText, round.text);
     }
-    return { ...round, response };
+    return {
+      ...round,
+      text: round.text || (hasOutputText ? visibleText : ""),
+      response,
+    };
   } finally {
     clearTimeout(timeoutId);
   }
