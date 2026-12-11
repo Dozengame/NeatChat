@@ -36,12 +36,15 @@ import {
   isOpenAIResponsesAdvancedModelConfig,
 } from "@/app/utils/openai-responses";
 import {
-  buildOpenAIResponsesPayload,
+  prepareOpenAIResponsesRequest,
+  finishOpenAIContinuation,
   ResponsesRequestPayload,
 } from "./openai-responses-builder";
 import {
   adaptPluginToolsForResponses,
   extractOpenAIResponsesText,
+  presentOpenAIRequestError,
+  getResponseContextTokens,
   runOpenAIResponsesToolLoop,
   sendOpenAIResponsesSseRound,
   type PluginFunctionExecutor,
@@ -50,6 +53,7 @@ import {
 
 import {
   ChatOptions,
+  OpenAIResponsesTraceMetadata,
   LLMApi,
   LLMModel,
   LLMUsage,
@@ -75,6 +79,10 @@ import {
   isAccessRestrictedPublicError,
   readResponsePayload,
 } from "@/app/utils/public-error";
+import {
+  assertOpenAIContextBudget,
+  estimateOpenAIContextTokens,
+} from "@/app/utils/context-budget";
 import { mergeLLMRequestConfig } from "../request-config";
 import {
   OPENAI_IMAGE_REQUEST_TIMEOUT_MS,
@@ -371,6 +379,9 @@ export class ChatGPTApi implements LLMApi {
         return;
       }
     }
+    let preparedResponses:
+      | ReturnType<typeof prepareOpenAIResponsesRequest>
+      | undefined;
     let requestPayload:
       | AzureChatRequestPayload
       | ResponsesRequestPayload
@@ -417,6 +428,8 @@ export class ChatGPTApi implements LLMApi {
             content,
             ...(useResponses
               ? {
+                  openaiInstructionScope: v.openaiInstructionScope,
+                  openaiContinuation: v.openaiContinuation,
                   openaiResponseId: v.openaiResponseId,
                   openaiResponseStored: v.openaiResponseStored,
                   openaiResponsesOutput: v.openaiResponsesOutput,
@@ -453,7 +466,10 @@ export class ChatGPTApi implements LLMApi {
           responsesFunctionExecutors = {};
         }
 
-        requestPayload = buildOpenAIResponsesPayload({
+        preparedResponses = prepareOpenAIResponsesRequest({
+          historyScope: options.openaiHistoryScope,
+          effortLocked: accessStore.lockedFields?.includes("reasoningEffort"),
+          contextBudget: options.openaiContextBudget,
           messages,
           modelConfig: {
             ...modelConfig,
@@ -474,6 +490,7 @@ export class ChatGPTApi implements LLMApi {
           webSearchMode,
           functionTools: responsesFunctionTools,
         });
+        requestPayload = preparedResponses.payload;
       } else {
         requestPayload = {
           messages,
@@ -535,6 +552,9 @@ export class ChatGPTApi implements LLMApi {
           );
           await runOpenAIResponsesToolLoop({
             initialPayload: requestPayload as ResponsesRequestPayload,
+            continuation: preparedResponses?.continuation,
+            priorInputTokens: preparedResponses?.priorInputTokens,
+            contextBudget: options.openaiContextBudget,
             executors: responsesFunctionExecutors,
             controller,
             sendRound: (payload) =>
@@ -716,6 +736,13 @@ export class ChatGPTApi implements LLMApi {
           );
         }
 
+        const estimatedInput = preparedResponses
+          ? assertOpenAIContextBudget(
+              preparedResponses.payload,
+              options.openaiContextBudget,
+              preparedResponses.priorInputTokens,
+            )
+          : 0;
         // make a fetch request
         const requestTimeoutMs = useResponses
           ? OPENAI_RESPONSES_TIMEOUT_MS
@@ -816,24 +843,36 @@ export class ChatGPTApi implements LLMApi {
         ) {
           throw new Error(Locale.Error.RequestFailed());
         }
-        options.onFinish(
-          message,
-          res,
-          useResponses
-            ? {
-                openaiResponseId:
-                  typeof resJson?.id === "string" ? resJson.id : undefined,
-                openaiResponseStored: storeResponses,
-                openaiResponsesOutput: Array.isArray(resJson?.output)
-                  ? resJson.output
-                  : undefined,
-              }
-            : undefined,
-        );
+        let metadata: OpenAIResponsesTraceMetadata | undefined;
+        if (useResponses) {
+          metadata = {
+            openaiResponseId:
+              typeof resJson?.id === "string" ? resJson.id : undefined,
+            openaiResponseStored: storeResponses,
+            openaiResponsesOutput: Array.isArray(resJson?.output)
+              ? resJson.output
+              : undefined,
+          };
+          if (preparedResponses?.continuation) {
+            const contextTokens =
+              getResponseContextTokens(resJson?.usage) ??
+              (estimatedInput
+                ? estimatedInput +
+                  estimateOpenAIContextTokens(resJson?.output ?? message)
+                : undefined);
+            metadata.openaiContinuation = finishOpenAIContinuation(
+              preparedResponses.continuation,
+              message,
+              metadata,
+              contextTokens,
+            );
+          }
+        }
+        options.onFinish(message, res, metadata);
       }
     } catch (e) {
       console.error("[OpenAI] chat request failed");
-      options.onError?.(e as Error);
+      options.onError?.(presentOpenAIRequestError(e as Error));
     }
   }
   async usage() {

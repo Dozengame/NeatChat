@@ -1,12 +1,17 @@
 import { estimateTokenLength } from "./token";
+export {
+  OPENAI_CONTEXT_WINDOW_TOKENS as OPENAI_GPT_56_CONTEXT_WINDOW_TOKENS,
+  OPENAI_INPUT_SAFETY_MARGIN_TOKENS as OPENAI_GPT_56_INPUT_SAFETY_MARGIN_TOKENS,
+} from "./context-budget";
+import {
+  OPENAI_CONTEXT_WINDOW_TOKENS,
+  OPENAI_INPUT_SAFETY_MARGIN_TOKENS,
+} from "./context-budget";
 import {
   clampOpenAIResponsesMaxOutputTokens,
   getOpenAIResponsesModelCapabilities,
   OPENAI_GPT_56_MAX_OUTPUT_TOKENS,
 } from "./openai-responses";
-
-export const OPENAI_GPT_56_CONTEXT_WINDOW_TOKENS = 1_050_000;
-export const OPENAI_GPT_56_INPUT_SAFETY_MARGIN_TOKENS = 64_000;
 
 type OpenAIHistoryMessage = {
   role?: string;
@@ -82,11 +87,11 @@ export function getOpenAIAllTurnsHistoryTokenBudget(params: {
   );
   const capabilities = getOpenAIResponsesModelCapabilities(params.model);
   const contextBudget =
-    (capabilities?.contextWindowTokens ?? OPENAI_GPT_56_CONTEXT_WINDOW_TOKENS) -
+    (capabilities?.contextWindowTokens ?? OPENAI_CONTEXT_WINDOW_TOKENS) -
     getReservedOutputTokens(params.model, params.maxOutputTokens);
   const remainingBudget =
     Math.min(capabilities?.maxInputTokens ?? Infinity, contextBudget) -
-    OPENAI_GPT_56_INPUT_SAFETY_MARGIN_TOKENS -
+    OPENAI_INPUT_SAFETY_MARGIN_TOKENS -
     fixedInputTokens;
   if (remainingBudget < 0) {
     throw new OpenAIResponsesFixedInputContextLimitError();
@@ -109,20 +114,29 @@ export function selectOpenAIAllTurnsHistory<
       0,
     ),
   );
+  return selectRecentHistoryTurns(params.segments, segmentCosts, budget);
+}
+
+export function selectRecentHistoryTurns<T>(
+  segments: { messages: T[]; pinned: boolean }[],
+  segmentCosts: number[],
+  budget: number,
+  recoveryError = new OpenAIResponsesRecoveryContextLimitError(),
+) {
   const selected = new Set<number>();
   let remainingBudget = budget;
 
-  for (let index = 0; index < params.segments.length; index += 1) {
-    if (!params.segments[index].pinned) continue;
+  for (let index = 0; index < segments.length; index += 1) {
+    if (!segments[index].pinned) continue;
     remainingBudget -= segmentCosts[index];
     selected.add(index);
   }
 
   if (remainingBudget < 0) {
-    throw new OpenAIResponsesRecoveryContextLimitError();
+    throw recoveryError;
   }
 
-  for (let index = params.segments.length - 1; index >= 0; index -= 1) {
+  for (let index = segments.length - 1; index >= 0; index -= 1) {
     if (selected.has(index)) continue;
     const segmentCost = segmentCosts[index];
     if (segmentCost > remainingBudget) break;
@@ -130,7 +144,7 @@ export function selectOpenAIAllTurnsHistory<
     selected.add(index);
   }
 
-  return params.segments.flatMap((segment, index) =>
+  return segments.flatMap((segment, index) =>
     selected.has(index) ? segment.messages : [],
   );
 }

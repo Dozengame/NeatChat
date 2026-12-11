@@ -2,9 +2,13 @@ import {
   applyOpenAIResponsesPromptCachePolicy,
   assertOpenAIResponsesReasoningContext,
   getOpenAIResponsesReasoningContexts,
+  getOpenAIResponsesDeploymentContext,
   clampOpenAIResponsesMaxOutputTokens,
   cloneOpenAIResponsesInput,
   isGpt6Model,
+  isGpt62Model,
+  getConfiguredOpenAIResponsesReasoningEffort,
+  type OpenAIResponsesReasoningEffortDefaults,
   normalizeOpenAIResponsesReasoningEffort,
   supportsOpenAIResponsesAdvancedFeatures,
   supportsOpenAIResponsesSampling,
@@ -19,6 +23,8 @@ import {
 export type OpenAIResponsesAdminPolicy = {
   lockedFields: readonly string[];
   temperature?: number;
+  reasoningEffort?: string;
+  reasoningEffortDefaults?: OpenAIResponsesReasoningEffortDefaults;
   textVerbosity: OpenAIResponsesTextVerbosity;
   maxOutputTokens?: number;
   reasoningMode: OpenAIResponsesReasoningMode;
@@ -32,6 +38,15 @@ type JsonRecord = Record<string, unknown>;
 
 function isRecord(value: unknown): value is JsonRecord {
   return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+export class OpenAIConfigurationUpdateError extends Error {
+  constructor() {
+    super(
+      "Configuration updates require standard single-agent mode with truncation disabled.",
+    );
+    this.name = "OpenAIConfigurationUpdateError";
+  }
 }
 
 export function enforceLockedOpenAIResponsesPolicy<T extends JsonRecord>(
@@ -50,12 +65,22 @@ export function enforceLockedOpenAIResponsesPolicy<T extends JsonRecord>(
     );
   }
   let result: JsonRecord = { ...body };
+  const lockedEffort = lockedFields.has("reasoningEffort")
+    ? policy.reasoningEffortDefaults
+      ? getConfiguredOpenAIResponsesReasoningEffort(
+          model,
+          policy.reasoningEffortDefaults,
+        )
+      : normalizeOpenAIResponsesReasoningEffort(policy.reasoningEffort, model)
+    : undefined;
   if (isGpt6Model(model)) {
     const reasoning = isRecord(body.reasoning) ? { ...body.reasoning } : {};
-    reasoning.effort = normalizeOpenAIResponsesReasoningEffort(
-      typeof reasoning.effort === "string" ? reasoning.effort : undefined,
-      model,
-    );
+    reasoning.effort =
+      lockedEffort ??
+      normalizeOpenAIResponsesReasoningEffort(
+        typeof reasoning.effort === "string" ? reasoning.effort : undefined,
+        model,
+      );
     result.reasoning = reasoning;
     if (!supportsOpenAIResponsesSampling(model, String(reasoning.effort))) {
       for (const field of [
@@ -132,7 +157,10 @@ export function enforceLockedOpenAIResponsesPolicy<T extends JsonRecord>(
       reasoning.mode = policy.reasoningMode;
     }
     if (lockedFields.has("reasoningContext")) {
-      reasoning.context = policy.reasoningContext;
+      reasoning.context = getOpenAIResponsesDeploymentContext(
+        model,
+        policy.reasoningContext,
+      );
     }
     result.reasoning = reasoning;
   }
@@ -167,6 +195,67 @@ export function enforceLockedOpenAIResponsesPolicy<T extends JsonRecord>(
     } else {
       delete result.prompt_cache_key;
     }
+  }
+
+  if (
+    isGpt62Model(model) &&
+    lockedEffort &&
+    result.previous_response_id &&
+    typeof result.input === "string"
+  ) {
+    result.input = [{ role: "user", content: result.input }];
+  }
+  if (isGpt62Model(model) && Array.isArray(result.input)) {
+    const pro = isRecord(result.reasoning) && result.reasoning.mode === "pro";
+    const multiAgent =
+      isRecord(result.multi_agent) && result.multi_agent.enabled === true;
+    const items = result.input.map((item) => {
+      if (!isRecord(item) || item.type !== "configuration_update") return item;
+      if (pro || multiAgent || result.truncation === "auto") {
+        throw new OpenAIConfigurationUpdateError();
+      }
+      if (!isRecord(item.reasoning) || item.reasoning.effort === undefined)
+        return item;
+      return {
+        ...item,
+        reasoning: {
+          ...item.reasoning,
+          effort:
+            lockedEffort ??
+            normalizeOpenAIResponsesReasoningEffort(
+              typeof item.reasoning.effort === "string"
+                ? item.reasoning.effort
+                : undefined,
+              model,
+            ),
+        },
+      };
+    });
+    // A prior response may contain an effort update from before an admin lock.
+    // Keep the server's locked value effective for an opaque stored chain.
+    if (
+      lockedEffort &&
+      result.previous_response_id &&
+      !pro &&
+      !multiAgent &&
+      result.truncation !== "auto" &&
+      !items.some(
+        (item) =>
+          isRecord(item) &&
+          item.type === "configuration_update" &&
+          isRecord(item.reasoning) &&
+          item.reasoning.effort === lockedEffort,
+      )
+    ) {
+      const userIndex = items.findIndex(
+        (item) => isRecord(item) && item.role === "user",
+      );
+      items.splice(userIndex < 0 ? items.length : userIndex, 0, {
+        type: "configuration_update",
+        reasoning: { effort: lockedEffort },
+      });
+    }
+    result.input = items;
   }
 
   if (isRecord(result.reasoning)) {

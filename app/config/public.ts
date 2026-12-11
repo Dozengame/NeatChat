@@ -4,6 +4,8 @@ import {
   clampOpenAIResponsesMaxOutputTokens,
   getConfiguredOpenAIResponsesReasoningEffort,
   getConfiguredOpenAIResponsesReasoningEfforts,
+  getOpenAIResponsesDeploymentContext,
+  isOpenAIResponsesAdvancedModelConfig,
   getMaxOutputTokensForReasoningEffort,
   normalizeOpenAIResponsesReasoningEffort,
   normalizeReasoningEffortModelKey,
@@ -63,6 +65,13 @@ export function buildPublicAppConfig(now = new Date()): PublicAppConfig {
     fallbackModelRef: `${OPENAI_RESPONSES_DEFAULT_MODEL}@OpenAI`,
   });
   const [model, providerName] = splitModelRef(forcedModelRef);
+  const configuredReasoningContext = serverConfig.openaiReasoningContext;
+  const reasoningContext = isOpenAIResponsesAdvancedModelConfig({
+    model,
+    providerName,
+  })
+    ? getOpenAIResponsesDeploymentContext(model, configuredReasoningContext)
+    : configuredReasoningContext;
   const reasoningEffort = (resolveOpenAIResponsesReasoningEffortDefault({
     model,
     providerName,
@@ -160,7 +169,7 @@ export function buildPublicAppConfig(now = new Date()): PublicAppConfig {
       max_output_tokens: defaultMaxOutputTokens,
       reasoningEffort,
       reasoningMode: serverConfig.openaiReasoningMode,
-      reasoningContext: serverConfig.openaiReasoningContext,
+      reasoningContext,
       inputImageDetail: serverConfig.openaiInputImageDetail,
       promptCacheMode: serverConfig.openaiPromptCacheMode,
       promptCacheKey: serverConfig.openaiPromptCacheKey ?? "",
@@ -170,6 +179,8 @@ export function buildPublicAppConfig(now = new Date()): PublicAppConfig {
       store: serverConfig.openaiStoreResponses,
       stream: true,
       historyMessageCount: 4,
+      contextBudgetTokens: serverConfig.openaiContextBudgetTokens,
+      customInstructions: serverConfig.defaultCustomInstructions,
       compressMessageLengthThreshold:
         serverConfig.openaiCompressMessageLengthThreshold,
       sendMemory: true,
@@ -187,7 +198,7 @@ export function buildPublicAppConfig(now = new Date()): PublicAppConfig {
         ? { reasoningMode: serverConfig.openaiReasoningMode }
         : {}),
       ...(lockedFields.includes("reasoningContext")
-        ? { reasoningContext: serverConfig.openaiReasoningContext }
+        ? { reasoningContext }
         : {}),
       ...(lockedFields.includes("inputImageDetail")
         ? { inputImageDetail: serverConfig.openaiInputImageDetail }
@@ -206,6 +217,7 @@ export function buildPublicAppConfig(now = new Date()): PublicAppConfig {
     allowedModels,
     reasoningEffortAllowlist: configuredReasoningEfforts,
     reasoningEffortDefaults: serverConfig.openaiReasoningEffortDefaults,
+    configuredReasoningContext,
     lockedFields,
     serverFlags: {
       needCode: serverConfig.needCode,

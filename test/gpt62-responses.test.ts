@@ -1,0 +1,700 @@
+jest.mock("@fortaine/fetch-event-source", () => ({
+  ...jest.requireActual("@fortaine/fetch-event-source"),
+  fetchEventSource: jest.fn(),
+}));
+import {
+  fetchEventSource,
+  EventStreamContentType,
+} from "@fortaine/fetch-event-source";
+import { buildOpenAIModelTestRequest } from "../app/utils/openai-model-test";
+import type { RequestMessage } from "../app/client/types";
+import {
+  finishOpenAIContinuation,
+  prepareOpenAIResponsesRequest,
+} from "../app/client/platforms/openai-responses-builder";
+import {
+  createResponsesRoundCollector,
+  extractOpenAIResponsesText,
+  runOpenAIResponsesToolLoop,
+  sendOpenAIResponsesSseRound,
+  type ResponsesRoundResult,
+} from "../app/client/platforms/openai-responses-tools";
+import { enforceLockedOpenAIResponsesPolicy } from "../app/api/openai-responses-policy";
+import { ServiceProvider, DEFAULT_MODELS } from "../app/constant";
+import { DEFAULT_CONFIG } from "../app/store/config";
+import {
+  getOpenAIResponsesModelCapabilities,
+  getOpenAIResponsesDeploymentContext,
+  applyOpenAIResponsesContextOnModelChange,
+  type OpenAIResponsesReasoningContext,
+  isGpt62Model,
+  normalizeOpenAIResponsesReasoningEffort,
+} from "../app/utils/openai-responses";
+
+const models = ["gpt-6.2-sol", "gpt-6.2-astra"];
+const first: RequestMessage[] = [
+  {
+    role: "system",
+    content: "Stable policy",
+    openaiInstructionScope: "stable",
+  },
+  { role: "system", content: "Today", openaiInstructionScope: "turn" },
+  { role: "user", content: "First" },
+];
+const second: RequestMessage = { role: "user", content: "Second" };
+const output = [
+  { type: "reasoning", encrypted_content: "sealed" },
+  {
+    type: "message",
+    role: "assistant",
+    phase: "commentary",
+    content: [{ type: "output_text", text: "Working" }],
+  },
+  {
+    type: "function_call",
+    id: "item",
+    call_id: "call",
+    name: "check",
+    arguments: "{}",
+  },
+  { type: "function_call_output", call_id: "call", output: "already checked" },
+  {
+    type: "message",
+    role: "assistant",
+    phase: "final_answer",
+    content: [{ type: "output_text", text: "Done" }],
+  },
+];
+type PrepareParams = Parameters<typeof prepareOpenAIResponsesRequest>[0];
+const build = (
+  messages: RequestMessage[],
+  model = models[0],
+  effort: "low" | "high" = "low",
+  overrides: Partial<PrepareParams> = {},
+) =>
+  prepareOpenAIResponsesRequest({
+    messages,
+    modelConfig: {
+      ...DEFAULT_CONFIG.modelConfig,
+      model,
+      providerName: ServiceProvider.OpenAI,
+      reasoningEffort: effort,
+    },
+    historyScope: "session:0",
+    contextBudget: 1000,
+    store: false,
+    ...overrides,
+  });
+function answer(
+  request: ReturnType<typeof build>,
+  model: string,
+  stored: boolean,
+  text = "Done",
+  items = output,
+): RequestMessage {
+  const metadata = {
+    openaiResponseId: "resp",
+    openaiResponseStored: stored,
+    openaiResponsesOutput: items,
+  };
+  return {
+    role: "assistant",
+    model,
+    content: text,
+    ...metadata,
+    openaiContinuation: finishOpenAIContinuation(
+      request.continuation!,
+      text,
+      metadata,
+      211,
+    ),
+  };
+}
+
+describe.each(models)("%s", (model) => {
+  test("is selectable with model-specific limits and legal API settings", () => {
+    expect(DEFAULT_MODELS.filter((entry) => entry.name === model)).toHaveLength(
+      1,
+    );
+    const snapshot = model + "-2026-12-10";
+    expect(isGpt62Model(snapshot.toUpperCase() + "@OpenAI")).toBe(true);
+    expect(isGpt62Model(model + "-custom")).toBe(false);
+    expect(getOpenAIResponsesModelCapabilities(model)).toMatchObject({
+      contextWindowTokens: 1050000,
+      maxInputTokens: 922000,
+      maxOutputTokens: 128000,
+      knowledgeCutoff: model.endsWith("astra") ? "2026-05-18" : "2026-06-01",
+      reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+    });
+    expect(buildOpenAIModelTestRequest(model, {}).reasoning).toEqual({
+      effort: "medium",
+    });
+    expect(
+      buildOpenAIModelTestRequest(model, { openaiReasoningEffort: "high" })
+        .reasoning,
+    ).toEqual({ effort: "high" });
+    expect(normalizeOpenAIResponsesReasoningEffort(undefined, model)).toBe(
+      "medium",
+    );
+    for (const old of ["none", "minimal"])
+      expect(normalizeOpenAIResponsesReasoningEffort(old, model)).toBe("low");
+    const { payload } = build(first, snapshot);
+    expect(payload.model).toBe(snapshot);
+    expect(payload.instructions).toBe("Today");
+    expect(payload.input).toEqual([
+      {
+        role: "developer",
+        content: [{ type: "input_text", text: "Stable policy" }],
+      },
+      { role: "user", content: [{ type: "input_text", text: "First" }] },
+    ]);
+    expect(payload.reasoning).not.toHaveProperty("context");
+    expect(payload).not.toHaveProperty("temperature");
+    expect(payload).not.toHaveProperty("top_p");
+  });
+
+  test.each([true, false])(
+    "preserves native order and updates effort with store=%s",
+    (store) => {
+      const initial = build(first, model, "low", { store });
+      const bot = answer(initial, model, store);
+      const conversation = [...first, bot, second];
+      conversation[1] = { ...conversation[1], content: "Tomorrow" };
+      const follow = build(conversation, model, "high", { store });
+      const update = {
+        type: "configuration_update",
+        reasoning: { effort: "high" },
+      };
+      const user = {
+        role: "user",
+        content: [{ type: "input_text", text: "Second" }],
+      };
+      expect(follow.payload.input).toEqual(
+        store
+          ? [update, user]
+          : [...(initial.payload.input as object[]), ...output, update, user],
+      );
+      expect(follow.payload.instructions).toBe("Tomorrow");
+      expect(follow.payload.reasoning?.effort).toBe("low");
+      expect(follow.payload.previous_response_id).toBe(
+        store ? "resp" : undefined,
+      );
+      expect(follow.priorInputTokens).toBe(store ? 211 : undefined);
+      const next = build(
+        [
+          ...conversation,
+          answer(follow, model, store),
+          { role: "user", content: "Third" },
+        ],
+        model,
+        "high",
+        { store },
+      );
+      expect(
+        (next.payload.input as object[]).filter(
+          (i: any) => i.type === "configuration_update",
+        ),
+      ).toHaveLength(store ? 0 : 1);
+    },
+  );
+
+  test("drops native IDs and opaque traces after a prefix edit, reset, migration or model change", () => {
+    const bot = answer(build(first, model), model, true);
+    for (const [messages, options] of [
+      [[...first.slice(0, 2), bot, second], {}],
+      [
+        [
+          { ...first[0], content: "Edited policy" },
+          ...first.slice(1),
+          bot,
+          second,
+        ],
+        {},
+      ],
+      [[...first, { ...bot, content: "Edited reply" }, second], {}],
+      [[...first, { ...bot, openaiContinuation: undefined }, second], {}],
+      [[...first, { ...bot, model: "gpt-6-luna" }, second], {}],
+      [[...first, bot, second], { historyScope: "session:summary2" }],
+    ] as const) {
+      const { payload } = build([...messages], model, "high", {
+        store: true,
+        ...options,
+      });
+      expect(payload.previous_response_id).toBeUndefined();
+      const wire = JSON.stringify(payload.input);
+      expect(wire).not.toContain("sealed");
+      expect(wire).not.toContain("function_call");
+      expect(wire).toContain("already checked");
+    }
+  });
+});
+
+describe.each(["gpt-6-luna", "gpt-6.1-sol"])(
+  "%s scoped all-turns history",
+  (model) => {
+    test.each([false, true])(
+      "signs the first request without a soft budget and severs edited history with store=%s",
+      (store) => {
+        const params = {
+          modelConfig: {
+            ...DEFAULT_CONFIG.modelConfig,
+            model,
+            providerName: ServiceProvider.OpenAI,
+            reasoningContext: "all_turns" as const,
+            reasoningEffort: "low" as const,
+          },
+          contextBudget: undefined,
+          store,
+        };
+        const start = build(first, model, "low", params);
+        expect(start.continuation).toBeDefined();
+        const reply = answer(start, model, store);
+        const before = build([...first, reply, second], model, "low", params);
+        expect(before.payload.previous_response_id).toBe(
+          store ? "resp" : undefined,
+        );
+        if (!store)
+          expect(before.payload.input).toEqual(expect.arrayContaining(output));
+        for (const messages of [
+          [
+            ...first.slice(0, -1),
+            { role: "user" as const, content: "Edited origin" },
+            reply,
+            second,
+          ],
+          [...first, { ...reply, content: "Edited answer" }, second],
+        ]) {
+          const changed = build(messages, model, "low", params);
+          expect(changed.payload.previous_response_id).toBeUndefined();
+          expect(JSON.stringify(changed.payload.input)).not.toContain("sealed");
+          expect(JSON.stringify(changed.payload.input)).toContain(
+            "already checked",
+          );
+        }
+        const oldPending = {
+          ...reply,
+          openaiContinuation: undefined,
+          openaiResponseStored: false,
+        };
+        const migrated = build(
+          [...first, oldPending, second],
+          model,
+          "low",
+          params,
+        );
+        expect(migrated.payload.previous_response_id).toBeUndefined();
+        expect(JSON.stringify(migrated.payload.input)).toContain(
+          "already checked",
+        );
+        expect(JSON.stringify(migrated.payload.input)).not.toContain(
+          "function_call",
+        );
+        // Auxiliary callers that do not manage conversation scope retain their
+        // established replay behavior with metadata from older application versions.
+        const auxiliary = build([...first, oldPending, second], model, "low", {
+          ...params,
+          historyScope: undefined,
+        });
+        expect(auxiliary.continuation).toBeUndefined();
+        expect(auxiliary.payload.input).toEqual(expect.arrayContaining(output));
+      },
+    );
+  },
+);
+
+test("adapts inherited context on a model switch and a deployment lock", () => {
+  const config = {
+    model: models[0],
+    providerName: "OpenAI",
+    reasoningContext: "all_turns" as OpenAIResponsesReasoningContext,
+  };
+  applyOpenAIResponsesContextOnModelChange(config, "gpt-6-luna", "OpenAI");
+  expect(config.reasoningContext).toBe("auto");
+  const previous = config.model;
+  config.model = "gpt-6.1-sol";
+  applyOpenAIResponsesContextOnModelChange(
+    config,
+    previous,
+    "OpenAI",
+    "all_turns",
+  );
+  expect(config.reasoningContext).toBe("all_turns");
+  config.model = previous;
+  config.reasoningContext = "all_turns";
+  applyOpenAIResponsesContextOnModelChange(config, models[0], "OpenAI");
+  expect(config.reasoningContext).toBe("all_turns");
+  expect(getOpenAIResponsesDeploymentContext(models[0], "all_turns")).toBe(
+    "auto",
+  );
+  expect(
+    getOpenAIResponsesDeploymentContext("gpt-6.1-terra", "all_turns"),
+  ).toBe("all_turns");
+  const policy = {
+    lockedFields: ["reasoningContext"],
+    reasoningMode: "standard",
+    reasoningContext: "all_turns",
+    inputImageDetail: "high",
+    promptCacheMode: "implicit",
+    textVerbosity: "medium",
+  } as const;
+  expect(
+    enforceLockedOpenAIResponsesPolicy(
+      {
+        model: models[1],
+        input: "Hi",
+        reasoning: { context: "auto" },
+      },
+      policy,
+    ).reasoning,
+  ).not.toHaveProperty("context");
+  expect(() =>
+    enforceLockedOpenAIResponsesPolicy(
+      {
+        model: models[1],
+        input: "Hi",
+        reasoning: { context: "all_turns" },
+      },
+      policy,
+    ),
+  ).toThrow("context");
+  expect(() =>
+    enforceLockedOpenAIResponsesPolicy(
+      {
+        model: "gpt-6.1-terra",
+        input: "Hi",
+        reasoning: { context: "auto" },
+      },
+      policy,
+    ),
+  ).toThrow("context");
+});
+
+test("collects typed SSE output in index order when terminal output is omitted", () => {
+  const collector = createResponsesRoundCollector();
+  collector.consume({
+    type: "response.output_item.added",
+    output_index: 1,
+    item: output[1],
+  });
+  expect(
+    collector.consume({
+      type: "response.output_text.delta",
+      output_index: 1,
+      delta: "Work",
+    })?.kind,
+  ).toBe("commentary");
+  output.forEach((item, index) =>
+    collector.consume({
+      type: "response.output_item.done",
+      output_index: index,
+      item,
+    }),
+  );
+  collector.consume({
+    type: "response.completed",
+    response: { id: "r", usage: { input_tokens: 12, output_tokens: 5 } },
+  });
+  expect(collector.complete()).toMatchObject({
+    id: "r",
+    output,
+    text: "Done",
+    contextTokens: 17,
+  });
+  expect(
+    extractOpenAIResponsesText({ output: [output[1]], output_text: "Working" }),
+  ).toBe("");
+});
+
+test.each([false, true])(
+  "replays the answer displayed by SSE when its item.done is missing (partial terminal output=%s)",
+  async (partialTerminal) => {
+    const call = {
+      type: "function_call",
+      id: "function_item",
+      call_id: "call",
+      name: "check",
+      arguments: "{}",
+    };
+    const commentary = {
+      type: "message",
+      role: "assistant",
+      id: "progress",
+      phase: "commentary",
+      content: [{ type: "output_text", text: "Checking" }],
+    };
+    const citation = {
+      type: "url_citation",
+      title: "Reference",
+      url: "https://example.com/reference",
+    };
+    const requests: unknown[] = [];
+    jest.mocked(fetchEventSource).mockImplementation(async (_url, options) => {
+      requests.push(JSON.parse(String(options.body)));
+      await options.onopen?.({
+        ok: true,
+        headers: new Headers({ "content-type": EventStreamContentType }),
+      } as Response);
+      const events =
+        requests.length === 1
+          ? [
+              {
+                type: "response.completed",
+                response: { id: "tool_round", output: [output[0], call] },
+              },
+            ]
+          : [
+              {
+                type: "response.output_item.done",
+                output_index: 0,
+                item: commentary,
+              },
+              {
+                type: "response.output_item.added",
+                output_index: 1,
+                item: {
+                  type: "message",
+                  role: "assistant",
+                  id: "answer",
+                  phase: "final_answer",
+                  status: "in_progress",
+                  content: [],
+                },
+              },
+              {
+                type: "response.content_part.added",
+                item_id: "answer",
+                content_index: 0,
+                part: { type: "output_text", text: "", annotations: [] },
+              },
+              {
+                type: "response.output_text.delta",
+                item_id: "answer",
+                content_index: 0,
+                delta: "result ",
+              },
+              {
+                type: "response.output_text.delta",
+                output_index: 1,
+                content_index: 0,
+                delta: "42",
+              },
+              {
+                type: "response.output_text.annotation.added",
+                item_id: "answer",
+                content_index: 0,
+                annotation_index: 0,
+                annotation: citation,
+              },
+              {
+                type: "response.completed",
+                response: {
+                  id: "answer_round",
+                  ...(partialTerminal ? { output: [commentary] } : {}),
+                },
+              },
+            ];
+      for (const event of events)
+        options.onmessage?.({ event: "", id: "", data: JSON.stringify(event) });
+      options.onclose?.();
+    });
+    const model = models[0];
+    const params = {
+      functionTools: [
+        {
+          type: "function" as const,
+          name: "check",
+          parameters: { type: "object", properties: {} },
+          strict: false as const,
+        },
+      ],
+    };
+    const initial = build(first, model, "low", params);
+    const onUpdate = jest.fn();
+    const onFinish = jest.fn();
+    const execute = jest.fn().mockResolvedValue("completed tool result");
+    const onError = jest.fn();
+    const controller = new AbortController();
+    await runOpenAIResponsesToolLoop({
+      initialPayload: initial.payload,
+      continuation: initial.continuation,
+      controller,
+      executors: { check: execute },
+      callbacks: { onFinish, onUpdate, onError },
+      sendRound: (payload) =>
+        sendOpenAIResponsesSseRound({
+          url: "/mock-stream",
+          headers: {},
+          payload,
+          controller,
+          timeoutMs: 5_000,
+          onUpdate,
+        }),
+    });
+    expect(onError.mock.calls).toEqual([]);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(requests).toHaveLength(2);
+    expect(onUpdate).toHaveBeenCalledWith("result 42", "42");
+    const [visible, , metadata] = onFinish.mock.calls[0];
+    expect(visible).toContain("result 42");
+    expect(visible).not.toContain("Checking");
+    const replay = build(
+      [
+        ...first,
+        { role: "assistant", model, content: visible, ...metadata },
+        second,
+      ],
+      model,
+      "low",
+      params,
+    ).payload.input;
+    expect(replay).toEqual([
+      ...(initial.payload.input as object[]),
+      output[0],
+      call,
+      {
+        type: "function_call_output",
+        call_id: "call",
+        output: "completed tool result",
+      },
+      commentary,
+      {
+        type: "message",
+        role: "assistant",
+        id: "answer",
+        phase: "final_answer",
+        status: "completed",
+        content: [
+          { type: "output_text", text: "result 42", annotations: [citation] },
+        ],
+      },
+      { role: "user", content: [{ type: "input_text", text: "Second" }] },
+    ]);
+  },
+);
+
+test("uses a completed refusal part once when the enclosing message is missing", () => {
+  const collector = createResponsesRoundCollector();
+  collector.consume({
+    type: "response.output_item.added",
+    output_index: 0,
+    item: {
+      type: "message",
+      id: "refusal",
+      role: "assistant",
+      phase: "final_answer",
+    },
+  });
+  collector.consume({
+    type: "response.refusal.delta",
+    item_id: "refusal",
+    delta: "I",
+  });
+  collector.consume({
+    type: "response.refusal.done",
+    item_id: "refusal",
+    refusal: "I cannot.",
+  });
+  collector.consume({
+    type: "response.content_part.done",
+    item_id: "refusal",
+    part: { type: "refusal", refusal: "I cannot." },
+  });
+  collector.consume({ type: "response.completed", response: { id: "r" } });
+  expect(collector.complete()).toMatchObject({
+    text: "I cannot.",
+    output: [
+      {
+        id: "refusal",
+        phase: "final_answer",
+        content: [{ type: "refusal", refusal: "I cannot." }],
+      },
+    ],
+  });
+});
+
+test("applies the same administrator lock to request-level effort and every in-stream configuration change", () => {
+  const update = {
+    type: "configuration_update",
+    reasoning: { effort: "high" },
+    text: { format: { type: "text" } },
+  };
+  const body = {
+    model: models[0],
+    input: [update],
+    reasoning: { effort: "low" },
+    top_p: 0.8,
+  };
+  const policy = {
+    lockedFields: ["reasoningEffort"],
+    reasoningEffortDefaults: { models: { [models[0]]: "medium" } },
+    reasoningMode: "standard",
+    reasoningContext: "auto",
+    inputImageDetail: "high",
+    promptCacheMode: "implicit",
+    textVerbosity: "medium",
+  } as const;
+  const enforced = enforceLockedOpenAIResponsesPolicy(body, policy);
+  const stored = enforceLockedOpenAIResponsesPolicy(
+    { ...body, input: "Next", previous_response_id: "prior" },
+    policy,
+  );
+  expect(stored.input).toEqual([
+    { type: "configuration_update", reasoning: { effort: "medium" } },
+    { role: "user", content: "Next" },
+  ]);
+  expect(() =>
+    enforceLockedOpenAIResponsesPolicy(
+      {
+        ...body,
+        multi_agent: { enabled: true },
+      },
+      policy,
+    ),
+  ).toThrow("standard single-agent");
+  expect(enforced.reasoning).toEqual({ effort: "medium" });
+  expect(enforced.input).toEqual([
+    { ...update, reasoning: { effort: "medium" } },
+  ]);
+  expect(enforced.top_p).toBeUndefined();
+  expect(update.reasoning.effort).toBe("high");
+});
+
+test.each([true, false])(
+  "checks the complete budget before a tool result is sent with store=%s",
+  async (store) => {
+    const call = {
+      type: "function_call" as const,
+      id: "c",
+      call_id: "c",
+      name: "check",
+      arguments: "{}",
+    };
+    const run = jest.fn().mockResolvedValue("x".repeat(4000));
+    const sendRound = jest
+      .fn<Promise<ResponsesRoundResult>, any[]>()
+      .mockResolvedValue({
+        id: "r",
+        output: [call],
+        calls: [call],
+        text: "",
+        contextTokens: 60,
+      });
+    const onError = jest.fn();
+    await runOpenAIResponsesToolLoop({
+      initialPayload: build(first, models[0], "low", { store }).payload,
+      contextBudget: 400,
+      sendRound,
+      executors: { check: run },
+      controller: new AbortController(),
+      callbacks: { onError },
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(sendRound).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][1].openaiResponsesRecoveryPending).toBe(true);
+    expect(onError.mock.calls[0][1].openaiResponsesOutput).toContainEqual({
+      type: "function_call_output",
+      call_id: "c",
+      output: "x".repeat(4000),
+    });
+  },
+);

@@ -65,9 +65,30 @@ import { registerChatStore } from "./chat-state-link";
 import {
   canReuseOpenAIResponsesHistory,
   getOpenAIResponsesModelCapabilities,
+  isGpt62Model,
   isOpenAIResponsesAdvancedModelConfig,
+  shouldEnableOpenAIResponsesWebSearch,
+  shouldRequireOpenAIResponsesWebSearch,
 } from "../utils/openai-responses";
-import { selectOpenAIAllTurnsHistory } from "../utils/openai-history";
+import {
+  selectOpenAIAllTurnsHistory,
+  selectRecentHistoryTurns,
+} from "../utils/openai-history";
+import {
+  estimateOpenAIContextTokens,
+  getEffectiveOpenAIInputBudget,
+  resolveOpenAIContextBudget,
+} from "../utils/context-budget";
+import {
+  estimateHistoryMessage,
+  hasClosedResponsesFunctionTrace,
+  includeInHistory,
+  getHistoryTurns,
+  planRollingHistory,
+  summarySourceHash,
+} from "../utils/rolling-history";
+export { hasClosedResponsesFunctionTrace } from "../utils/rolling-history";
+import { summarizeCrossModelToolResults } from "../client/platforms/openai-responses-builder";
 import { createTrailingThrottledJSONStorage } from "../utils/chat-persist-storage";
 import {
   createStreamUpdateCoalescer,
@@ -126,27 +147,6 @@ export function createMessage(override: Partial<ChatMessage>): ChatMessage {
   };
 }
 
-export function hasClosedResponsesFunctionTrace(message: ChatMessage) {
-  const output = message.openaiResponsesOutput;
-  if (!Array.isArray(output)) return false;
-  const callIds = new Set(
-    output.flatMap((item: any) =>
-      item?.type === "function_call" && typeof item.call_id === "string"
-        ? [item.call_id]
-        : [],
-    ),
-  );
-  if (callIds.size === 0) return false;
-  const outputIds = new Set(
-    output.flatMap((item: any) =>
-      item?.type === "function_call_output" && typeof item.call_id === "string"
-        ? [item.call_id]
-        : [],
-    ),
-  );
-  return Array.from(callIds).every((callId) => outputIds.has(callId));
-}
-
 export interface ChatStat {
   tokenCount: number;
   wordCount: number;
@@ -163,6 +163,7 @@ export interface ChatSession {
   stat: ChatStat;
   lastUpdate: number;
   lastSummarizeIndex: number;
+  memorySourceHash?: string;
   clearContextIndex?: number;
 
   mask: Mask;
@@ -241,6 +242,78 @@ function countMessages(msgs: ChatMessage[]) {
     (pre, cur) => pre + estimateTokenLength(getMessageTextContent(cur)),
     0,
   );
+}
+
+function getSessionContextBudget(session: ChatSession) {
+  return resolveOpenAIContextBudget(
+    session.mask.modelConfig,
+    session.mask.modelConfigMeta,
+    useAppConfig.getState().serverConfigSnapshot?.defaults.contextBudgetTokens,
+  );
+}
+
+function getSummaryCursor(session: ChatSession, requireCoverage = false) {
+  const clear = session.clearContextIndex ?? 0;
+  const end = session.lastSummarizeIndex;
+  if (!session.memoryPrompt || end <= clear || end > session.messages.length)
+    return clear;
+  // Older releases sometimes advanced to the end after summarizing only a
+  // suffix. Rebuild token-mode history from the available transcript.
+  if (requireCoverage && !session.memorySourceHash) return clear;
+  if (
+    session.memorySourceHash &&
+    session.memorySourceHash !== summarySourceHash(session.messages, clear, end)
+  )
+    return clear;
+  return end;
+}
+
+function toSummaryMessage(msg: ChatMessage): ChatMessage {
+  // A summary is a fresh text task. Feed tool outcomes as historical data and
+  // omit response IDs, encrypted reasoning and executable tool calls.
+  const content =
+    msg.role === "assistant"
+      ? [
+          getMessageTextContentWithoutThinking(msg),
+          summarizeCrossModelToolResults(msg),
+        ]
+          .filter(Boolean)
+          .join("\n\n")
+      : msg.content;
+  return { id: msg.id, role: msg.role, content, date: msg.date };
+}
+
+async function getSummaryClient(session: ChatSession) {
+  const config = useAppConfig.getState();
+  const access = useAccessStore.getState();
+  const catalog = collectModelsWithDefaultModelAndPolicy(
+    config.models,
+    config.customModels || access.customModels || "",
+    access.defaultModel,
+    access.allowedModels,
+  );
+  const { model, providerName, reasoningEffort, max_output_tokens } =
+    resolveSummaryRequestConfig({
+      targetModelConfig: session.mask.modelConfig,
+      fallbackModelConfig: config.modelConfig,
+      publicConfig: config.serverConfigSnapshot,
+      availableModelRefs: new Set(
+        catalog
+          .filter((m) => m.available)
+          .map((m) => `${m.name}@${m.provider?.providerName}`),
+      ),
+    });
+  const { getClientApi } = await import("../client/api");
+  return {
+    api: getClientApi(providerName as ServiceProvider),
+    config: {
+      ...session.mask.modelConfig,
+      model,
+      providerName,
+      reasoningEffort,
+      max_output_tokens,
+    },
+  };
 }
 
 function fillTemplateWith(
@@ -485,6 +558,297 @@ export const useChatStore = createPersistStore(
       };
     }
 
+    // Key by session ID so overlapping sends and the background pass share one
+    // upstream request, including when onUserInput uses a pre-send snapshot.
+    const summaryFlights = new Map<string, Promise<boolean>>();
+
+    function findSummarySession(id: string) {
+      const { sessions, temporarySession } = _get();
+      return temporarySession?.id === id
+        ? temporarySession
+        : sessions.find((session) => session.id === id);
+    }
+
+    function startSummary(
+      session: ChatSession,
+      start: number,
+      end: number,
+      client?: Awaited<ReturnType<typeof getSummaryClient>>,
+      signal?: AbortSignal,
+      maxSummaryTokens?: number,
+    ): Promise<boolean> {
+      const existing = summaryFlights.get(session.id);
+      if (existing) return existing;
+      if (signal?.aborted) return Promise.resolve(false);
+      const clear = session.clearContextIndex ?? 0;
+      const sourceHash = summarySourceHash(session.messages, clear, end);
+      const previousMemory = session.memoryPrompt;
+      const oldCursor = session.lastSummarizeIndex;
+      const live = findSummarySession(session.id);
+      if (!live || (live.clearContextIndex ?? 0) !== clear)
+        return Promise.resolve(false);
+      if (
+        live.lastSummarizeIndex !== oldCursor ||
+        live.memoryPrompt !== previousMemory
+      ) {
+        return Promise.resolve(live.lastSummarizeIndex > start);
+      }
+      if (
+        live !== session &&
+        summarySourceHash(live.messages, clear, end) !== sourceHash
+      ) {
+        return Promise.resolve(false);
+      }
+      const summaryMessages = session.messages
+        .slice(start, end)
+        .filter(includeInHistory)
+        .map(toSummaryMessage);
+      if (summaryMessages.length === 0) return Promise.resolve(false);
+      if (
+        previousMemory &&
+        (start > clear || (client && oldCursor === 0 && clear === 0))
+      ) {
+        summaryMessages.unshift({
+          role: "assistant",
+          content: Locale.Store.Prompt.History(previousMemory),
+          date: "",
+        } as ChatMessage);
+      }
+      summaryMessages.push(
+        createMessage({
+          role: "system",
+          content: Locale.Store.Prompt.Summarize,
+          date: "",
+        }),
+      );
+      let resolve!: (committed: boolean) => void;
+      const done = new Promise<boolean>((r) => {
+        resolve = r;
+      });
+      summaryFlights.set(session.id, done);
+      let controller: AbortController | undefined;
+      let settled = false;
+      const finish = (committed: boolean) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", abort);
+        controller?.signal.removeEventListener("abort", cancelled);
+        summaryFlights.delete(session.id);
+        resolve(committed);
+      };
+      const cancelled = () => finish(false);
+      const abort = () => {
+        controller?.abort();
+        finish(false);
+      };
+      signal?.addEventListener("abort", abort, { once: true });
+
+      void (async () => {
+        const request = client ?? (await getSummaryClient(session));
+        if (settled) return;
+        await request.api.llm.chat({
+          messages: summaryMessages,
+          config: { ...request.config, stream: true },
+          onController(c) {
+            controller = c;
+            if (settled || c.signal.aborted) {
+              abort();
+              return;
+            }
+            c.signal.addEventListener("abort", cancelled, { once: true });
+          },
+          onFinish(message, response) {
+            if (settled) return;
+            const text = getMessageTextContentWithoutThinking({
+              role: "assistant",
+              content: message,
+            });
+            if (
+              !text ||
+              response?.status !== 200 ||
+              (maxSummaryTokens !== undefined &&
+                estimateOpenAIContextTokens(text) > maxSummaryTokens)
+            ) {
+              finish(false);
+              return;
+            }
+            let committed = false;
+            get().updateTargetSession(session, (live) => {
+              if (
+                (live.clearContextIndex ?? 0) !== clear ||
+                live.memoryPrompt !== previousMemory ||
+                live.lastSummarizeIndex !== oldCursor ||
+                !live.mask.modelConfig.sendMemory ||
+                live.messages.length < end ||
+                summarySourceHash(live.messages, clear, end) !== sourceHash
+              )
+                return;
+              live.memoryPrompt = text;
+              live.lastSummarizeIndex = end;
+              live.memorySourceHash = sourceHash;
+              committed = true;
+            });
+            if (committed) flushChatPersistence();
+            finish(committed);
+          },
+          onError() {
+            finish(false);
+            console.error("[Summarize] request failed");
+          },
+        });
+      })().catch(() => {
+        finish(false);
+        console.error("[Summarize] request failed");
+      });
+      return done;
+    }
+
+    async function getBudgetedHistory(
+      session: ChatSession,
+      fixed: ChatMessage[],
+      memoryPosition: number,
+      pending: ChatMessage | undefined,
+      budget: number,
+      background: boolean,
+      signal?: AbortSignal,
+    ): Promise<ChatMessage[]> {
+      const { modelConfig } = session.mask;
+      const limit = getEffectiveOpenAIInputBudget(
+        modelConfig.model,
+        modelConfig.max_output_tokens,
+        budget,
+      );
+      const pendingText = pending ? getMessageTextContent(pending) : "";
+      let toolTokens = shouldEnableOpenAIResponsesWebSearch(pendingText)
+        ? estimateOpenAIContextTokens([{ type: "web_search" }])
+        : 0;
+      if (
+        session.mask.plugin?.length &&
+        !shouldRequireOpenAIResponsesWebSearch(pendingText) &&
+        !session.messages
+          .slice(session.clearContextIndex ?? 0)
+          .some((m) => m.openaiResponsesRecoveryPending)
+      ) {
+        const { usePluginStore } = await import("./plugin");
+        const [tools] = usePluginStore
+          .getState()
+          .getAsTools(session.mask.plugin);
+        toolTokens += estimateOpenAIContextTokens(tools);
+      }
+      const estimate = (msg: ChatMessage) =>
+        estimateHistoryMessage(
+          msg,
+          modelConfig.model,
+          modelConfig.inputImageDetail,
+        );
+      const fixedTokens =
+        fixed.reduce((n, msg) => n + estimate(msg), toolTokens) +
+        (pending ? estimate(pending) : 0);
+      if (fixedTokens > limit) {
+        if (background) return [];
+        throw new Error(Locale.Error.ContextBudgetExceeded);
+      }
+      const clear = session.clearContextIndex ?? 0;
+      let cursor = modelConfig.sendMemory
+        ? getSummaryCursor(session, true)
+        : clear;
+      let memoryText = session.memoryPrompt;
+      for (;;) {
+        const memory =
+          cursor > clear
+            ? ({
+                role: isGpt62Model(modelConfig.model) ? "assistant" : "system",
+                content: Locale.Store.Prompt.History(memoryText),
+                date: "",
+              } as ChatMessage)
+            : undefined;
+        const prefix = memory
+          ? [
+              ...fixed.slice(0, memoryPosition),
+              memory,
+              ...fixed.slice(memoryPosition),
+            ]
+          : fixed;
+        const prefixTokens =
+          fixedTokens + (memory ? estimateHistoryMessage(memory) : 0);
+        const turns = getHistoryTurns(
+          session.messages,
+          cursor,
+          modelConfig.model,
+          modelConfig.inputImageDetail,
+        );
+        if (!modelConfig.sendMemory) {
+          const recent = selectRecentHistoryTurns(
+            turns,
+            turns.map((t) => t.tokens),
+            limit - fixedTokens,
+            new Error(Locale.Error.ContextBudgetExceeded),
+          );
+          return fixed.concat(recent);
+        }
+        const pinnedTokens = turns.reduce(
+          (n, t) => n + (t.pinned ? t.tokens : 0),
+          0,
+        );
+        if (fixedTokens + pinnedTokens > limit) {
+          if (background) return [];
+          throw new Error(Locale.Error.ContextBudgetExceeded);
+        }
+        const { total, end } = planRollingHistory(turns, prefixTokens, limit);
+        let completeThrough = end;
+        let replacedTokens = prefixTokens - fixedTokens;
+        if (end !== undefined) {
+          // An imported long conversation may require more than one summary.
+          // Each summary covers the oldest prefix that fits its own request.
+          let summaryTokens =
+            estimateOpenAIContextTokens(Locale.Store.Prompt.Summarize) +
+            (memory ? estimateHistoryMessage(memory) : 0);
+          completeThrough = undefined;
+          for (const turn of turns) {
+            if (turn.end > end) break;
+            summaryTokens += turn.messages.reduce(
+              (n, msg) => n + estimateHistoryMessage(toSummaryMessage(msg)),
+              0,
+            );
+            if (summaryTokens > limit) break;
+            completeThrough = turn.end;
+            replacedTokens += turn.tokens;
+          }
+        }
+        const work =
+          completeThrough === undefined
+            ? undefined
+            : startSummary(
+                session,
+                cursor,
+                completeThrough,
+                undefined,
+                signal,
+                Math.min(Math.floor(limit / 2), replacedTokens - 1),
+              );
+        if (background) return [];
+        if (total <= limit)
+          return prefix.concat(turns.flatMap((turn) => turn.messages));
+        if (!work || !(await work) || signal?.aborted)
+          throw new Error(Locale.Error.ContextSummaryFailed);
+        const live = findSummarySession(session.id);
+        const next = live?.lastSummarizeIndex ?? 0;
+        if (
+          !live ||
+          next <= cursor ||
+          next > session.messages.length ||
+          live.memorySourceHash !==
+            summarySourceHash(session.messages, clear, next)
+        )
+          throw new Error(Locale.Error.ContextSummaryFailed);
+        // The snapshot excludes the pending turn appended to the visible store.
+        session.lastSummarizeIndex = next;
+        session.memorySourceHash = live.memorySourceHash;
+        session.memoryPrompt = memoryText = live.memoryPrompt;
+        cursor = next;
+      }
+    }
+
     const methods = {
       forkSession() {
         // 获取当前会话
@@ -499,6 +863,10 @@ export const useChatStore = createPersistStore(
 
         newSession.topic = currentSession.topic;
         newSession.customInstructions = currentSession.customInstructions;
+        newSession.clearContextIndex = currentSession.clearContextIndex;
+        newSession.memoryPrompt = currentSession.memoryPrompt;
+        newSession.lastSummarizeIndex = currentSession.lastSummarizeIndex;
+        newSession.memorySourceHash = currentSession.memorySourceHash;
         // 深拷贝消息
         newSession.messages = currentSession.messages.map((msg) => ({
           ...msg,
@@ -711,7 +1079,11 @@ export const useChatStore = createPersistStore(
           get().checkMcpJson(message, targetSession);
         }
 
-        get().summarizeSession(false, targetSession);
+        void get()
+          .summarizeSession(false, targetSession)
+          .catch(() => {
+            console.error("[Summarize] failed to prepare summary");
+          });
       },
 
       async onUserInput(
@@ -727,6 +1099,7 @@ export const useChatStore = createPersistStore(
         const session =
           options?.targetSession ?? get().ensureCurrentSessionSaved();
         const modelConfig = { ...session.mask.modelConfig };
+        const contextBudget = getSessionContextBudget(session);
         const requestPluginIds = [...(session.mask.plugin ?? [])];
         const pendingRecoveryMessageIds = new Set(
           session.messages
@@ -850,6 +1223,7 @@ export const useChatStore = createPersistStore(
             "openaiResponseStored",
             "openaiResponsesOutput",
             "openaiResponsesRecoveryPending",
+            "openaiContinuation",
           ] as const) {
             if (Object.prototype.hasOwnProperty.call(metadata, field)) {
               botMessage[field] = metadata[field];
@@ -933,6 +1307,7 @@ export const useChatStore = createPersistStore(
             ...options,
             session: promptSession,
             pendingUserMessage: userMessage,
+            signal: preflightController.signal,
           });
         } catch (error) {
           settleRequestFailure(error);
@@ -969,6 +1344,14 @@ export const useChatStore = createPersistStore(
             allowTools: true,
             pluginIds: requestPluginIds,
             openaiResponsesRecoveryPending,
+            openaiContextBudget: contextBudget || undefined,
+            openaiHistoryScope: JSON.stringify([
+              session.id,
+              promptSession.clearContextIndex ?? 0,
+              modelConfig.sendMemory
+                ? getSummaryCursor(promptSession, contextBudget > 0)
+                : 0,
+            ]),
             onUpdate(message) {
               if (requestSettled) return;
               botMessage.streaming = true;
@@ -1137,12 +1520,15 @@ export const useChatStore = createPersistStore(
         systemPrompt?: string;
         session?: ChatSession;
         pendingUserMessage?: ChatMessage;
+        backgroundSummary?: boolean;
+        signal?: AbortSignal;
       }) {
         // 每次发送都允许已失败的 MCP 在冷却后恢复，同时保持聊天可用。
         await checkMcpEnabledAndPreloadPrompt();
 
         const session = options?.session ?? get().currentSession();
         const modelConfig = session.mask.modelConfig;
+        const contextBudget = getSessionContextBudget(session);
         const supportsAdvancedResponses = isOpenAIResponsesAdvancedModelConfig({
           model: modelConfig.model,
           providerName: modelConfig.providerName,
@@ -1182,10 +1568,47 @@ export const useChatStore = createPersistStore(
           .join("\n\n");
         const customInstructions = session.customInstructions?.trim() ?? "";
 
-        var systemPrompts: ChatMessage[] = [];
+        let systemPrompts: ChatMessage[] = [];
+        const stablePrefix =
+          supportsAdvancedResponses && isGpt62Model(modelConfig.model);
 
         // 修改这部分逻辑，确保不会发送空的系统提示词
-        if (shouldInjectSystemPrompts) {
+        if (stablePrefix) {
+          const lines = DEFAULT_SYSTEM_TEMPLATE.split("\n");
+          const render = (template: string) =>
+            fillTemplateWith("", { ...modelConfig, template }, true).trim();
+          const stable = shouldInjectSystemPrompts
+            ? render(
+                lines.filter((line) => !line.includes("{{time}}")).join("\n"),
+              )
+            : "";
+          const date = shouldInjectSystemPrompts
+            ? render(
+                lines.filter((line) => line.includes("{{time}}")).join("\n"),
+              )
+            : "";
+          if (stable) {
+            systemPrompts.push(
+              createMessage({
+                role: "system",
+                content: stable,
+                openaiInstructionScope: "stable",
+              }),
+            );
+          }
+          const turn = [date, composedMcpSystemPrompt]
+            .filter(Boolean)
+            .join("\n\n");
+          if (turn) {
+            systemPrompts.push(
+              createMessage({
+                role: "system",
+                content: turn,
+                openaiInstructionScope: "turn",
+              }),
+            );
+          }
+        } else if (shouldInjectSystemPrompts) {
           const defaultSystemPrompt = fillTemplateWith(
             "",
             { ...modelConfig, template: DEFAULT_SYSTEM_TEMPLATE },
@@ -1216,28 +1639,41 @@ export const useChatStore = createPersistStore(
               createMessage({
                 role: "system",
                 content: customInstructions,
+                ...(stablePrefix ? { openaiInstructionScope: "stable" } : {}),
               }),
             ]
           : [];
 
+        if (contextBudget > 0) {
+          return getBudgetedHistory(
+            session,
+            [...systemPrompts, ...customInstructionPrompts, ...contextPrompts],
+            systemPrompts.length + customInstructionPrompts.length,
+            options?.pendingUserMessage,
+            contextBudget,
+            !!options?.backgroundSummary,
+            options?.signal,
+          );
+        }
+
         const memoryPrompt = session.memoryPrompt.length
           ? ({
-              role: "system",
+              role: stablePrefix ? "assistant" : "system",
               content: Locale.Store.Prompt.History(session.memoryPrompt),
               date: "",
             } as ChatMessage)
           : undefined;
         // long term memory
+        const longTermMemoryStartIndex = getSummaryCursor(session);
         const shouldSendLongTermMemory =
           modelConfig.sendMemory &&
           session.memoryPrompt &&
           session.memoryPrompt.length > 0 &&
-          session.lastSummarizeIndex > clearContextIndex;
+          longTermMemoryStartIndex > clearContextIndex;
         const longTermMemoryPrompts =
           !preserveAllReasoningTurns && shouldSendLongTermMemory && memoryPrompt
             ? [memoryPrompt]
             : [];
-        const longTermMemoryStartIndex = session.lastSummarizeIndex;
 
         // short term memory
         const shortTermMemoryStartIndex = Math.max(
@@ -1387,6 +1823,9 @@ export const useChatStore = createPersistStore(
         get().updateTargetSession(session, (session) => {
           session.messages = [];
           session.memoryPrompt = "";
+          session.lastSummarizeIndex = 0;
+          session.clearContextIndex = undefined;
+          session.memorySourceHash = undefined;
         });
       },
 
@@ -1407,45 +1846,17 @@ export const useChatStore = createPersistStore(
           return;
         }
 
-        const accessConfig = useAccessStore.getState();
-        const summaryModelCatalog = collectModelsWithDefaultModelAndPolicy(
-          config.models,
-          config.customModels || accessConfig.customModels || "",
-          accessConfig.defaultModel,
-          accessConfig.allowedModels,
-        );
-        const availableSummaryModelRefs = new Set(
-          summaryModelCatalog
-            .filter((model) => model.available)
-            .map((model) => `${model.name}@${model.provider?.providerName}`),
-        );
-        const summaryRequestConfig = resolveSummaryRequestConfig({
-          targetModelConfig: modelConfig,
-          fallbackModelConfig: config.modelConfig,
-          publicConfig: config.serverConfigSnapshot,
-          availableModelRefs: availableSummaryModelRefs,
-        });
-        const { model, providerName, reasoningEffort, max_output_tokens } =
-          summaryRequestConfig;
-        const summaryModelConfig = {
-          ...modelConfig,
-          model,
-          providerName,
-          reasoningEffort,
-          max_output_tokens,
-        };
-        const { getClientApi } = await import("../client/api");
-        const api: ClientApi = getClientApi(providerName as ServiceProvider);
-
-        // remove error messages if any
-        // const messages = session.messages;
-        const messages = session.messages.map((v) => ({
-          ...v,
-          content:
-            v.role === "assistant"
-              ? getMessageTextContentWithoutThinking(v)
-              : getMessageTextContent(v),
-        }));
+        const budget = getSessionContextBudget(session);
+        const allTurns =
+          isOpenAIResponsesAdvancedModelConfig(modelConfig) &&
+          modelConfig.reasoningContext === "all_turns";
+        const shouldCheckTitle =
+          refreshTitle ||
+          (config.enableAutoGenerateTitle && session.topic === DEFAULT_TOPIC);
+        let client: Awaited<ReturnType<typeof getSummaryClient>> | undefined;
+        const messages = shouldCheckTitle
+          ? session.messages.map(toSummaryMessage)
+          : [];
 
         // should summarize topic after chating more than 50 words
         const SUMMARIZE_MIN_LEN = 50;
@@ -1470,10 +1881,11 @@ export const useChatStore = createPersistStore(
                 content: Locale.Store.Prompt.Topic,
               }),
             );
-          api.llm.chat({
+          client = await getSummaryClient(session);
+          client.api.llm.chat({
             messages: topicMessages,
             config: {
-              ...summaryModelConfig,
+              ...client.config,
               stream: false,
             },
             onFinish(message, responseRes) {
@@ -1488,67 +1900,40 @@ export const useChatStore = createPersistStore(
             },
           });
         }
-        const summarizeIndex = Math.max(
-          session.lastSummarizeIndex,
-          session.clearContextIndex ?? 0,
-        );
-        let toBeSummarizedMsgs = messages
-          .filter((msg) => !msg.isError)
-          .slice(summarizeIndex);
-
-        const historyMsgLength = countMessages(toBeSummarizedMsgs);
-        const summaryOutputBudget =
-          typeof summaryModelConfig.max_output_tokens === "number" &&
-          summaryModelConfig.max_output_tokens > 0
-            ? summaryModelConfig.max_output_tokens
-            : 4000;
-
-        if (historyMsgLength > summaryOutputBudget) {
-          const n = toBeSummarizedMsgs.length;
-          toBeSummarizedMsgs = toBeSummarizedMsgs.slice(
-            Math.max(0, n - modelConfig.historyMessageCount),
-          );
-        }
-        const memoryPrompt = get().getMemoryPrompt(session);
-        if (memoryPrompt) {
-          // add memory prompt
-          toBeSummarizedMsgs.unshift(memoryPrompt);
-        }
-
-        const lastSummarizeIndex = session.messages.length;
-
-        if (
-          historyMsgLength > modelConfig.compressMessageLengthThreshold &&
-          modelConfig.sendMemory
-        ) {
-          api.llm.chat({
-            messages: toBeSummarizedMsgs.concat(
-              createMessage({
-                role: "system",
-                content: Locale.Store.Prompt.Summarize,
-                date: "",
-              }),
-            ),
-            config: {
-              ...summaryModelConfig,
-              stream: true,
-            },
-            onUpdate(message) {
-              session.memoryPrompt = message;
-            },
-            onFinish(message, responseRes) {
-              if (responseRes?.status === 200) {
-                get().updateTargetSession(session, (session) => {
-                  session.lastSummarizeIndex = lastSummarizeIndex;
-                  session.memoryPrompt = message; // Update the memory prompt for stored it in local storage
-                });
-              }
-            },
-            onError() {
-              console.error("[Summarize] request failed");
-            },
+        if (!modelConfig.sendMemory || allTurns) return;
+        if (budget > 0) {
+          // The same planner accounts for fixed input and whole tool turns both
+          // after a reply and immediately before the next ordinary request.
+          await get().getMessagesWithMemory({
+            session,
+            backgroundSummary: true,
           });
+          return;
         }
+        const start = getSummaryCursor(session);
+        const turns = getHistoryTurns(session.messages, start);
+        const eligible = session.messages
+          .slice(start)
+          .filter((m) => !m.isError);
+        const length = countMessages(eligible);
+        if (length <= modelConfig.compressMessageLengthThreshold) return;
+        client ??= await getSummaryClient(session);
+        const summaryBudget = client.config.max_output_tokens || 4000;
+        const itemLimit =
+          length > summaryBudget
+            ? Math.max(1, modelConfig.historyMessageCount)
+            : Infinity;
+        let end = start;
+        for (const turn of turns) {
+          if (
+            !turn.complete ||
+            turn.pinned ||
+            (end > start && turn.end - start > itemLimit)
+          )
+            break;
+          end = turn.end;
+        }
+        if (end > start) startSummary(session, start, end, client);
       },
 
       updateStat(message: ChatMessage, session: ChatSession) {

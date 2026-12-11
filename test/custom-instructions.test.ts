@@ -15,11 +15,14 @@ jest.mock("../app/client/api", () => ({
 import { getClientApi } from "../app/client/api";
 import { getAllTools, isMcpEnabled } from "../app/mcp/actions";
 import {
-  applyCustomInstructionsDefaults,
+  getCustomInstructions,
   DEFAULT_CONFIG,
-  DEFAULT_CUSTOM_INSTRUCTIONS,
   useAppConfig,
 } from "../app/store/config";
+import { DEFAULT_CUSTOM_INSTRUCTIONS } from "../app/utils/custom-instructions.cjs";
+import { migrateCustomInstructionPreference } from "../app/utils/custom-instruction-preference";
+import { applyPublicAppConfig } from "../app/store/access";
+import { buildPublicAppConfig } from "../app/config/public";
 import { useChatStore } from "../app/store/chat";
 import { ChatControllerPool } from "../app/client/controller";
 import Locale from "../app/locales";
@@ -97,7 +100,7 @@ describe("custom instructions", () => {
   test("does not send saved instructions when disabled", async () => {
     useAppConfig.setState({
       enableCustomInstructions: false,
-      customInstructions: "Do not include this.",
+      customInstructionsOverride: "Do not include this.",
     });
 
     await useChatStore.getState().onUserInput("Hello");
@@ -449,7 +452,7 @@ describe("custom instructions", () => {
   test("sends enabled instructions with a new chat", async () => {
     useAppConfig.setState({
       enableCustomInstructions: true,
-      customInstructions: "Always answer with concise bullet points.",
+      customInstructionsOverride: "Always answer with concise bullet points.",
     });
 
     await useChatStore.getState().onUserInput("Hello");
@@ -463,6 +466,46 @@ describe("custom instructions", () => {
         }),
       ]),
     );
+  });
+
+  test("applies deployment defaults on the first turn and preserves previous conversation snapshots", async () => {
+    const config = buildPublicAppConfig();
+    const changeDefault = (text: string) =>
+      applyPublicAppConfig({
+        ...config,
+        defaults: { ...config.defaults, customInstructions: text },
+      });
+    const send = async () => {
+      chatMock.mockClear();
+      await useChatStore.getState().onUserInput("Hi");
+      return getSentMessages().map((message) => message.content);
+    };
+
+    changeDefault("first deployment");
+    expect(await send()).toContain("first deployment");
+    changeDefault("second deployment");
+    expect(await send()).toContain("first deployment");
+    useChatStore.getState().forkSession();
+    expect(await send()).toContain("first deployment");
+
+    useChatStore.getState().newSession();
+    expect(await send()).toContain("second deployment");
+    useAppConfig.setState({ customInstructionsOverride: "my preference" });
+    changeDefault("third deployment");
+    useChatStore.getState().newSession();
+    expect(await send()).toContain("my preference");
+    useAppConfig.setState({ customInstructionsOverride: "" });
+    useChatStore.getState().newSession();
+    expect(await send()).not.toContain("third deployment");
+    useAppConfig.setState({
+      customInstructionsOverride: null,
+      enableCustomInstructions: false,
+    });
+    useChatStore.getState().newSession();
+    expect(await send()).not.toContain("third deployment");
+    useAppConfig.setState({ enableCustomInstructions: true });
+    useChatStore.getState().newSession();
+    expect(await send()).toContain("third deployment");
   });
 
   test("injects the official GPT-5.6 knowledge cutoff", async () => {
@@ -497,7 +540,7 @@ describe("custom instructions", () => {
     async (model, cutoff) => {
       useAppConfig.setState({
         enableCustomInstructions: false,
-        customInstructions: "Do not inject this saved preference.",
+        customInstructionsOverride: "Do not inject this saved preference.",
         modelConfig: {
           ...DEFAULT_CONFIG.modelConfig,
           model: model as any,
@@ -535,7 +578,7 @@ describe("custom instructions", () => {
     "%s keeps the existing conversation instruction snapshot",
     async (model) => {
       useAppConfig.setState({
-        customInstructions: "Original conversation instructions.",
+        customInstructionsOverride: "Original conversation instructions.",
         modelConfig: {
           ...DEFAULT_CONFIG.modelConfig,
           model: model as any,
@@ -551,7 +594,7 @@ describe("custom instructions", () => {
         currentSessionIndex: 0,
       });
       useAppConfig.setState({
-        customInstructions: "Updated global instructions.",
+        customInstructionsOverride: "Updated global instructions.",
       });
       chatMock.mockClear();
 
@@ -579,59 +622,45 @@ describe("custom instructions", () => {
 });
 
 describe("custom instructions defaults", () => {
-  test("enables the new preset for a new user", () => {
-    expect(DEFAULT_CONFIG).toMatchObject({
-      enableCustomInstructions: true,
-      customInstructions: DEFAULT_CUSTOM_INSTRUCTIONS,
-    });
-    expect(applyCustomInstructionsDefaults({})).toMatchObject({
-      enableCustomInstructions: true,
-      customInstructions: DEFAULT_CUSTOM_INSTRUCTIONS,
-    });
+  test("new users inherit the built-in fallback", () => {
+    expect(DEFAULT_CONFIG.enableCustomInstructions).toBe(true);
+    expect(DEFAULT_CONFIG.customInstructionsOverride).toBeNull();
+    expect(getCustomInstructions(DEFAULT_CONFIG)).toBe(
+      DEFAULT_CUSTOM_INSTRUCTIONS,
+    );
   });
 
   test.each([
-    ["missing", undefined],
-    ["blank", ""],
-    ["whitespace-only", " \n\t"],
-    ["legacy", LEGACY_DEFAULT_CUSTOM_INSTRUCTIONS],
-    ["previous", PREVIOUS_DEFAULT_CUSTOM_INSTRUCTIONS],
-  ])("upgrades the %s preset while preserving its switch", (_, text) => {
-    for (const enabled of [false, true, undefined]) {
-      const state = applyCustomInstructionsDefaults({
-        enableCustomInstructions: enabled,
-        customInstructions: text,
-      });
-
-      expect(state).toMatchObject({
-        enableCustomInstructions: enabled ?? true,
-        customInstructions: DEFAULT_CUSTOM_INSTRUCTIONS,
-      });
-    }
-  });
-
-  test.each([
-    "Use a terse tone.",
+    undefined,
+    LEGACY_DEFAULT_CUSTOM_INSTRUCTIONS,
+    PREVIOUS_DEFAULT_CUSTOM_INSTRUCTIONS,
     DEFAULT_CUSTOM_INSTRUCTIONS,
+  ])("recognizes an exact historical default", (text) => {
+    expect(
+      migrateCustomInstructionPreference({ customInstructions: text }),
+    ).toEqual({ customInstructionsOverride: null });
+  });
+
+  test.each([
+    "",
+    " \n\t",
+    "Use a terse tone.",
     `${PREVIOUS_DEFAULT_CUSTOM_INSTRUCTIONS}\n请附示例。`,
     ` ${LEGACY_DEFAULT_CUSTOM_INSTRUCTIONS} `,
-  ])("preserves a user-provided preset and its switch", (text) => {
-    for (const enabled of [false, true, undefined]) {
-      const state = applyCustomInstructionsDefaults({
-        enableCustomInstructions: enabled,
-        customInstructions: text,
-      });
-
-      expect(state).toMatchObject({
-        enableCustomInstructions: enabled ?? true,
-        customInstructions: text,
-      });
-    }
+  ])("preserves a user-provided value from version 4.7 or a backup", (text) => {
+    expect(
+      migrateCustomInstructionPreference({ customInstructions: text }),
+    ).toEqual({ customInstructionsOverride: text });
   });
 
-  test.each([4.5, 4.6])(
+  test.each([
+    [4.5, PREVIOUS_DEFAULT_CUSTOM_INSTRUCTIONS, null],
+    [4.6, " \n\t", null],
+    [4.7, "", ""],
+    [4.7, "my instructions", "my instructions"],
+  ] as const)(
     "rehydrates persisted version %s without enabling disabled instructions",
-    async (version) => {
+    async (version, text, expected) => {
       const persist = (useAppConfig as any).persist;
       const previousOptions = persist.getOptions();
       const previousState = useAppConfig.getState();
@@ -640,7 +669,8 @@ describe("custom instructions defaults", () => {
         ...DEFAULT_CONFIG,
         modelConfig: { ...DEFAULT_CONFIG.modelConfig },
         models: [],
-        customInstructions: PREVIOUS_DEFAULT_CUSTOM_INSTRUCTIONS,
+        customInstructionsOverride: undefined,
+        customInstructions: text,
         enableCustomInstructions: false,
       };
 
@@ -655,15 +685,15 @@ describe("custom instructions defaults", () => {
         await persist.rehydrate();
 
         expect(useAppConfig.getState()).toMatchObject({
-          customInstructions: DEFAULT_CUSTOM_INSTRUCTIONS,
+          customInstructionsOverride: expected,
           enableCustomInstructions: false,
         });
         expect(setItem).toHaveBeenCalledWith(
           previousOptions.name,
           expect.objectContaining({
-            version: 4.7,
+            version: 4.8,
             state: expect.objectContaining({
-              customInstructions: DEFAULT_CUSTOM_INSTRUCTIONS,
+              customInstructionsOverride: expected,
               enableCustomInstructions: false,
             }),
           }),

@@ -1,4 +1,6 @@
 import { DEFAULT_MODELS, DEFAULT_GA_ID } from "../constant";
+import { parseDefaultCustomInstructions } from "../utils/custom-instructions.cjs";
+import { parseContextBudgetTokens } from "../utils/context-budget";
 import {
   buildAccessControlConfig,
   getAccessCodeHashes,
@@ -80,6 +82,8 @@ declare global {
       OPENAI_MAX_OUTPUT_TOKENS?: string; // responses api max_output_tokens
       OPENAI_TEXT_VERBOSITY?: string; // responses api text verbosity
       OPENAI_COMPRESS_MESSAGE_LENGTH_THRESHOLD?: string; // default history compression threshold
+      OPENAI_CONTEXT_BUDGET_TOKENS?: string;
+      DEFAULT_CUSTOM_INSTRUCTIONS?: string;
       WEBUI_CONFIG_VERSION?: string; // public config version
       WEBUI_LOCKED_FIELDS?: string; // comma separated locked fields
       WEBUI_ALLOWED_MODELS?: string; // comma separated model@Provider list
@@ -335,6 +339,12 @@ export const getServerSideConfig = () => {
     openaiPromptCacheMode,
     openaiPromptCacheKey,
     openaiCompressMessageLengthThreshold,
+    openaiContextBudgetTokens: parseContextBudgetTokens(
+      process.env.OPENAI_CONTEXT_BUDGET_TOKENS,
+    ),
+    defaultCustomInstructions: parseDefaultCustomInstructions(
+      process.env.DEFAULT_CUSTOM_INSTRUCTIONS,
+    ),
     webuiConfigVersion: process.env.WEBUI_CONFIG_VERSION?.trim() || undefined,
     webuiLockedFields: process.env.WEBUI_LOCKED_FIELDS,
     webuiAllowedModels: process.env.WEBUI_ALLOWED_MODELS,

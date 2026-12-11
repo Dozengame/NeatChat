@@ -1,9 +1,12 @@
 import { ChatSession, useChatStore } from "../store/chat";
-import { useAccessStore } from "../store/access";
+import { applyPublicAppConfig, useAccessStore } from "../store/access";
 import { useAppConfig } from "../store/config";
 import { useMaskStore } from "../store/mask";
 import { usePromptStore } from "../store/prompt";
 import { StoreKey } from "../constant";
+import { migrateCustomInstructionPreference } from "./custom-instruction-preference";
+import type { PublicAppConfig } from "./public-app-config";
+import { DEFAULT_CONTEXT_BUDGET_TOKENS } from "./context-budget";
 
 function cloneSyncState<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
@@ -184,9 +187,57 @@ const MergeStates: StateMerger = {
       },
     };
   },
-  [StoreKey.Config]: mergeWithUpdate<AppState[StoreKey.Config]>,
-  [StoreKey.Access]: mergeWithUpdate<AppState[StoreKey.Access]>,
+  [StoreKey.Config]: (local, remote) =>
+    mergeWithLocalServerConfig(
+      migrateSyncedPreferences(local),
+      migrateSyncedPreferences(remote),
+    ),
+  [StoreKey.Access]: mergeWithLocalServerConfig,
 };
+
+function migrateSyncedPreferences(state: AppState[StoreKey.Config]) {
+  const config = migrateCustomInstructionPreference(state);
+  if (!config.modelConfig) return config;
+  // Restore the value and its source together. Otherwise merging an older
+  // backup can attach this device's budget override to a legacy history count.
+  const defaults = config.serverConfigSnapshot?.defaults;
+  const previousDefaults = {
+    historyMessageCount: defaults?.historyMessageCount ?? 4,
+    contextBudgetTokens:
+      defaults?.contextBudgetTokens ?? DEFAULT_CONTEXT_BUDGET_TOKENS,
+  };
+  const modelConfigMeta = { ...config.modelConfigMeta };
+  for (const field of ["historyMessageCount", "contextBudgetTokens"] as const) {
+    if (modelConfigMeta[field]) continue;
+    const value = config.modelConfig[field];
+    modelConfigMeta[field] = {
+      source:
+        value !== undefined && value !== previousDefaults[field]
+          ? "user_override"
+          : "server_default",
+      updatedAt: config.lastUpdateTime ?? 0,
+    };
+  }
+  return {
+    ...config,
+    modelConfigMeta,
+    modelConfig: {
+      ...config.modelConfig,
+      contextBudgetTokens:
+        config.modelConfig.contextBudgetTokens ??
+        previousDefaults.contextBudgetTokens,
+    },
+  };
+}
+
+function mergeWithLocalServerConfig<
+  T extends { lastUpdateTime?: number; serverConfigSnapshot?: PublicAppConfig },
+>(local: T, remote: T) {
+  return {
+    ...mergeWithUpdate(local, remote),
+    serverConfigSnapshot: local.serverConfigSnapshot,
+  };
+}
 
 export function getLocalAppState() {
   const appState = Object.fromEntries(
@@ -199,9 +250,11 @@ export function getLocalAppState() {
 }
 
 export function setLocalAppState(appState: AppState) {
+  const deployment = useAppConfig.getState().serverConfigSnapshot;
   Object.entries(LocalStateSetters).forEach(([key, setter]) => {
     setter(appState[key as keyof AppState]);
   });
+  if (deployment) applyPublicAppConfig(deployment);
 }
 
 export function mergeAppState(localState: AppState, remoteState: AppState) {

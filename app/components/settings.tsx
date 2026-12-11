@@ -18,7 +18,13 @@ import {
 import { ModelConfigList } from "./model-config";
 
 import { IconButton } from "./button";
-import { SubmitKey, Theme, useAppConfig } from "../store/config";
+import {
+  getCustomInstructions,
+  SubmitKey,
+  Theme,
+  useAppConfig,
+} from "../store/config";
+import { CUSTOM_INSTRUCTIONS_MAX_LENGTH } from "../utils/custom-instructions.cjs";
 import { useAccessStore } from "../store/access";
 import { useUpdateStore } from "../store/update";
 
@@ -207,9 +213,15 @@ function useSettingsView() {
   const customCount = promptStore.getUserPrompts().length ?? 0;
   const customInstructionsDescriptionId =
     "settings-custom-instructions-description";
+  const customInstructions = getCustomInstructions(config);
+  function setCustomInstructionsOverride(value: string | null) {
+    updateConfig((state) => {
+      state.customInstructionsOverride = value;
+    });
+  }
   const customInstructionsDescription =
     Locale.Settings.CustomInstructions.Content.SubTitle(
-      config.customInstructions.length,
+      customInstructions.length,
     );
   const [shouldShowPromptModal, setShowPromptModal] = useState(false);
 
@@ -1298,19 +1310,15 @@ function useSettingsView() {
                         }
                         aria-describedby={customInstructionsDescriptionId}
                         className={styles["custom-instructions-input"]}
-                        value={config.customInstructions}
-                        maxLength={1500}
+                        value={customInstructions}
+                        maxLength={CUSTOM_INSTRUCTIONS_MAX_LENGTH}
                         rows={6}
                         disabled={!config.enableCustomInstructions}
                         placeholder={
                           Locale.Settings.CustomInstructions.Content.Placeholder
                         }
                         onInput={(e) =>
-                          updateConfig(
-                            (config) =>
-                              (config.customInstructions =
-                                e.currentTarget.value),
-                          )
+                          setCustomInstructionsOverride(e.currentTarget.value)
                         }
                       />
                       <div className={styles["custom-instructions-actions"]}>
@@ -1322,6 +1330,18 @@ function useSettingsView() {
                           bordered
                           disabled={!config.enableCustomInstructions}
                           onClick={() => setShowCustomInstructionsModal(true)}
+                        />
+                        <IconButton
+                          aria={
+                            Locale.Settings.CustomInstructions.Content.Reset
+                          }
+                          icon={<ResetIcon />}
+                          text={
+                            Locale.Settings.CustomInstructions.Content.Reset
+                          }
+                          bordered
+                          disabled={config.customInstructionsOverride === null}
+                          onClick={() => setCustomInstructionsOverride(null)}
                         />
                       </div>
                       <span
@@ -1552,6 +1572,7 @@ function useSettingsView() {
                 <IconButton
                   key="done"
                   icon={<ConfirmIcon />}
+                  aria={Locale.Settings.CustomInstructions.Content.Done}
                   text={Locale.Settings.CustomInstructions.Content.Done}
                   bordered
                   onClick={() => setShowCustomInstructionsModal(false)}
@@ -1562,18 +1583,15 @@ function useSettingsView() {
                 aria-label={Locale.Settings.CustomInstructions.Content.Title}
                 aria-describedby={customInstructionsDescriptionId}
                 className={`${styles["custom-instructions-input"]} ${styles["custom-instructions-modal-input"]}`}
-                value={config.customInstructions}
-                maxLength={1500}
+                value={customInstructions}
+                maxLength={CUSTOM_INSTRUCTIONS_MAX_LENGTH}
                 rows={16}
                 disabled={!config.enableCustomInstructions}
                 placeholder={
                   Locale.Settings.CustomInstructions.Content.Placeholder
                 }
                 onInput={(e) =>
-                  updateConfig(
-                    (config) =>
-                      (config.customInstructions = e.currentTarget.value),
-                  )
+                  setCustomInstructionsOverride(e.currentTarget.value)
                 }
               />
             </Modal>

@@ -24480,15 +24480,15 @@ describe("Gemini visual migration shell", () => {
     expect(settings).toContain(
       'className={styles["custom-instructions-status"]}',
     );
-    expect(settings).toContain("value={config.customInstructions}");
-    expect(settings).toContain("maxLength={1500}");
+    expect(settings).toContain("value={customInstructions}");
+    expect(settings).toContain("maxLength={CUSTOM_INSTRUCTIONS_MAX_LENGTH}");
     expect(settings).toContain("rows={6}");
     expect(settings).toContain("disabled={!config.enableCustomInstructions}");
     expect(settings).toContain(
       "Locale.Settings.CustomInstructions.Content.Placeholder",
     );
     expect(settings).toMatch(
-      /config\.customInstructions = e\.currentTarget\.value/,
+      /setCustomInstructionsOverride\(e\.currentTarget\.value\)/,
     );
 
     for (const tokenMap of [

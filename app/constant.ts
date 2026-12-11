@@ -1,7 +1,9 @@
 import {
-  OPENAI_GPT_61_MODEL_CAPABILITIES,
-  OPENAI_GPT_61_MODELS,
+  OPENAI_GPT_6_CAPABILITIES,
+  OPENAI_GPT_6_MODELS,
 } from "./utils/openai-responses";
+
+export { OPENAI_GPT_6_MODELS };
 
 const OWNER = "tianzhentech";
 const REPO = "NeatChat";
@@ -268,15 +270,12 @@ Latex block: $$e=mc^2$$
 
 export const KnowledgeCutOffDate: Record<string, string> = {
   ...Object.fromEntries(
-    OPENAI_GPT_61_MODELS.map((model) => [
+    OPENAI_GPT_6_MODELS.map((model) => [
       model,
-      OPENAI_GPT_61_MODEL_CAPABILITIES[model].knowledgeCutoff,
+      OPENAI_GPT_6_CAPABILITIES[model].knowledgeCutoff,
     ]),
   ),
   default: "2021-09",
-  "gpt-6-astra": "2026-04-30",
-  "gpt-6-sol": "2026-04-20",
-  "gpt-6-luna": "2026-05-18",
   "gpt-5.6": "2026-02-16",
   "gpt-5.6-sol": "2026-02-16",
   "gpt-5.6-terra": "2026-02-16",
@@ -318,12 +317,6 @@ export const DEFAULT_TTS_VOICES = [
   "nova",
   "shimmer",
 ];
-
-export const OPENAI_GPT_6_MODELS = [
-  "gpt-6-luna",
-  "gpt-6-sol",
-  "gpt-6-astra",
-] as const;
 
 export const OPENAI_GPT_56_MODELS = [
   "gpt-5.6",
@@ -459,11 +452,7 @@ const chatglmModels = [
 
 let seq = 1000; // 内置的模型序号生成器从1000开始
 export const DEFAULT_MODELS = [
-  ...[
-    ...OPENAI_GPT_6_MODELS,
-    ...OPENAI_GPT_61_MODELS,
-    ...OPENAI_GPT_56_MODELS,
-  ].map((name) => ({
+  ...[...OPENAI_GPT_6_MODELS, ...OPENAI_GPT_56_MODELS].map((name) => ({
     name,
     available: true,
     sorted: seq++,
