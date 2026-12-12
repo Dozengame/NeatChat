@@ -16,8 +16,9 @@ import {
   useAppConfig,
 } from "../app/store/config";
 import { useChatStore } from "../app/store/chat";
-import { ServiceProvider } from "../app/constant";
+import { ServiceProvider, StoreKey } from "../app/constant";
 import type { PublicAppConfig } from "../app/utils/public-app-config";
+import { getLocalAppState, mergeAppState } from "../app/utils/sync";
 
 function publicConfig(
   overrides: Partial<PublicAppConfig> = {},
@@ -804,6 +805,43 @@ describe("applyPublicAppConfig", () => {
         .max_output_tokens,
     ).toBe(10000);
   });
+});
+
+test("a reset takes precedence over a cloud snapshot newer than the previous local edit", () => {
+  const original = useAppConfig.getState();
+  const snapshot = publicConfig();
+  useAppConfig.setState({
+    serverConfigSnapshot: snapshot,
+    fontSize: 17,
+    lastUpdateTime: 100,
+  });
+  const remote = {
+    ...getLocalAppState()[StoreKey.Config],
+    fontSize: 19,
+    lastUpdateTime: 200,
+  };
+  const clock = jest.spyOn(Date, "now").mockReturnValue(300);
+  const onChange = jest.fn();
+  const unsubscribe = useAppConfig.subscribe(onChange);
+  try {
+    useAppConfig.getState().reset();
+    expect(onChange).toHaveBeenCalledTimes(1);
+    const merged = mergeAppState(getLocalAppState(), {
+      [StoreKey.Config]: remote,
+    });
+    expect(merged[StoreKey.Config]).toMatchObject({
+      lastUpdateTime: 300,
+      fontSize: DEFAULT_CONFIG.fontSize,
+      serverConfigSnapshot: snapshot,
+      customModels: snapshot.legacy.customModels,
+      modelConfig: { model: snapshot.forced.model },
+      modelConfigMeta: { model: { source: "admin_forced", locked: true } },
+    });
+  } finally {
+    unsubscribe();
+    clock.mockRestore();
+    useAppConfig.setState(original);
+  }
 });
 
 describe("sanitizeAccessPersistedState", () => {

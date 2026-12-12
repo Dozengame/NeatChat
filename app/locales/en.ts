@@ -64,6 +64,8 @@ const en: LocaleType = {
     SubTitle: (count: number) => `${count} messages`,
     EditMessage: {
       Title: "Edit All Messages",
+      EmptyImagePrompt:
+        "Enter an image description or remove the empty preview.",
       Topic: {
         Title: "Topic",
         SubTitle: "Change the current topic",
@@ -164,6 +166,9 @@ const en: LocaleType = {
       UploadImageDescription: "Add a visual reference",
       UploadFile: "Upload file",
       UploadFileDescription: "PDF, document, code or data",
+      CreateImage: "Create image",
+      ResumeImage: "Resume image",
+      ImageModeDescription: "Switch to image mode",
       ImageUploadUnavailable:
         "The current model does not support image attachments",
       PromptLibrary: "Prompt library",
