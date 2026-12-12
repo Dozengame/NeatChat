@@ -20,6 +20,7 @@ import {
   type ImageCreationState,
   type ImageTurnOptions,
   prepareImageTurn,
+  resolveImagePrompt,
   forkImageState,
   imageTitle,
   imageParameters,
@@ -616,6 +617,23 @@ function canContinueMcp(session: ChatSession | undefined, turn: ChatTurn) {
   );
 }
 
+async function hasMcpAccess(clientId: string, turn: ChatTurn) {
+  try {
+    if (!(await isMcpEnabled())) {
+      mcpCache = createMcpCache();
+      return false;
+    }
+    const server = (await getMcpChatServerStates())[clientId];
+    return (
+      server?.status === "active" &&
+      (turn.mcpClientIds !== undefined || server.chatDefaultEnabled !== false)
+    );
+  } catch {
+    console.error("[MCP] failed to verify tool access");
+    return false;
+  }
+}
+
 function createMcpCache() {
   return {
     enabled: false,
@@ -776,6 +794,7 @@ export function releaseRemovedImages(removed: ChatMessage[]) {
 }
 
 const DEFAULT_CHAT_STATE = {
+  chatLoadFailed: false,
   sessions: [] as ChatSession[],
   temporarySession: createEmptySession() as ChatSession | undefined,
   currentSessionIndex: TEMPORARY_SESSION_INDEX,
@@ -1435,7 +1454,7 @@ export const useChatStore = createPersistStore(
           !message.openaiResponsesRecoveryPending &&
           hasMcpJsonStart(getMessageTextContentWithoutThinking(message))
         ) {
-          get().checkMcpJson(message, targetSession, turn);
+          void get().checkMcpJson(message, targetSession, turn);
           // The result has not been received yet. Wait for the final reply
           // before allowing the request and result to enter a summary.
           return;
@@ -1449,7 +1468,7 @@ export const useChatStore = createPersistStore(
       },
 
       async onUserInput(
-        content: string,
+        input: string,
         attachImages?: string[],
         isMcpResponse?: boolean,
         options?: {
@@ -1503,6 +1522,9 @@ export const useChatStore = createPersistStore(
               modelConfig[key] = value;
           }
         }
+        // Save the same description that the image planner will use, including
+        // follow-up answers, without rewriting the original version.
+        const content = resolveImagePrompt(input, options?.image);
         const contextBudget = getSessionContextBudget(session);
         const requestPluginIds = [
           ...(options?.pluginIds ?? session.mask.plugin ?? []),
@@ -1511,8 +1533,9 @@ export const useChatStore = createPersistStore(
           mcpClientIds: options?.mcpClientIds?.slice(),
           pluginIds: requestPluginIds,
           systemPrompt: options?.systemPrompt,
-          openaiSearchInput:
-            options?.openaiSearchInput ?? (isMcpResponse ? "" : content),
+          openaiSearchInput: options?.image
+            ? content
+            : options?.openaiSearchInput ?? (isMcpResponse ? "" : content),
           grant: options?.grant,
           mcp: options?.mcp,
         };
@@ -1772,7 +1795,7 @@ export const useChatStore = createPersistStore(
           if (isOpenAIImageGeneration) {
             const imageTurn = await prepareImageTurn({
               session: promptSession,
-              content,
+              content: input,
               attachments: attachImages ?? [],
               id: botMessage.id,
               options: options?.image,
@@ -2722,13 +2745,23 @@ export const useChatStore = createPersistStore(
       },
       async clearAllData() {
         chatPersistStorage.suspendWrites(StoreKey.Chat);
-        ChatControllerPool.stopAll();
-        await chatPersistStorage.removeItem(StoreKey.Chat);
-        await indexedDBStorage.clear();
-        if (typeof caches !== "undefined")
-          await caches.delete("chatgpt-next-web-file");
-        localStorage.clear();
-        location.reload();
+        // Never resume writes from the pre-clear session, even if the
+        // browser refuses to delete its file cache.
+        try {
+          set({ _hasHydrated: false });
+          mcpCache = createMcpCache();
+          ChatControllerPool.stopAll();
+          await chatPersistStorage.removeItem(StoreKey.Chat);
+          await indexedDBStorage.clear();
+          localStorage.clear();
+          if (typeof caches !== "undefined")
+            await caches.delete("chatgpt-next-web-file");
+        } catch {
+          console.error("[Chat] failed to clear all local data");
+          window.alert(Locale.Chat.ClearIncomplete);
+        } finally {
+          location.reload();
+        }
       },
       setLastInput(lastInput: string) {
         set({
@@ -2736,7 +2769,7 @@ export const useChatStore = createPersistStore(
         });
       },
       /** check if the message contains MCP JSON and execute the MCP action */
-      checkMcpJson(
+      async checkMcpJson(
         message: ChatMessage,
         targetSession?: ChatSession,
         turn?: ChatTurn,
@@ -2748,9 +2781,16 @@ export const useChatStore = createPersistStore(
         if (hasMcpJsonStart(content)) {
           const actionSession = targetSession ?? get().currentSession();
           const originalCommand = message.content;
+          let provisionalGuard: ChatMessage | undefined;
           const settleMcpRequestFailure = () => {
             const failureMessage = formatFailedMcpRequestForChat();
             get().updateTargetSession(actionSession, (session) => {
+              if (
+                provisionalGuard &&
+                session.messages.includes(provisionalGuard)
+              ) {
+                delete provisionalGuard.toolRetryBlocked;
+              }
               const targetMessage = session.messages.find(
                 (item) => item.id === message.id,
               );
@@ -2763,7 +2803,8 @@ export const useChatStore = createPersistStore(
               session.messages = session.messages.concat();
               session.lastUpdate = Date.now();
             });
-            flushChatPersistence();
+            if (provisionalGuard) flushChatPersistenceNow();
+            else flushChatPersistence();
             showToast(Locale.Mcp.Chat.ToolFailure);
           };
 
@@ -2796,40 +2837,57 @@ export const useChatStore = createPersistStore(
                 settleMcpRequestFailure();
                 return;
               }
-              executeMcpAction(mcpRequest.clientId, mcpRequest.mcp)
-                .then(async (result) => {
-                  const formattedResult = formatMcpToolResultForChat(
-                    mcpRequest.clientId,
-                    result,
-                  );
-                  let authorized = false;
-                  try {
-                    if (await isMcpEnabled()) {
-                      const states = await getMcpChatServerStates();
-                      const server = states[mcpRequest.clientId];
-                      authorized =
-                        server?.status === "active" &&
-                        (turn.mcpClientIds !== undefined ||
-                          server.chatDefaultEnabled !== false);
-                    } else {
-                      mcpCache = createMcpCache();
-                    }
-                  } catch {
-                    console.error("[MCP] failed to verify tool access");
-                  }
-                  const live = findSummarySession(actionSession.id);
-                  if (!authorized || !canContinueMcp(live, turn)) {
-                    offerLocalMcpResult(formattedResult);
-                    return;
-                  }
-                  await get().onUserInput(formattedResult, [], true, {
-                    ...turn,
-                    targetSession: live,
-                  });
-                })
-                .catch(() => {
-                  settleMcpRequestFailure();
-                });
+              // A continuation has a synthetic user message. Protect the
+              // original question before the first external side effect.
+              const origin = live.messages.at(-turn.mcp.messages.length);
+              if (
+                !origin ||
+                origin.role !== "user" ||
+                origin.isMcpResponse ||
+                !get()._hasHydrated ||
+                !get().sessions.includes(live)
+              ) {
+                settleMcpRequestFailure();
+                return;
+              }
+              if (!origin.toolRetryBlocked && turn.mcp.messages.length === 2)
+                provisionalGuard = origin;
+              get().updateTargetSession(live, (session) => {
+                origin.toolRetryBlocked = true;
+                session.messages = session.messages.concat();
+              });
+              await chatPersistStorage.flushNow(StoreKey.Chat);
+              const authorized = await hasMcpAccess(mcpRequest.clientId, turn);
+              const destination = findSummarySession(actionSession.id);
+              if (
+                !authorized ||
+                !canContinueMcp(destination, turn) ||
+                !destination.messages.at(-turn.mcp.messages.length)
+                  ?.toolRetryBlocked
+              ) {
+                settleMcpRequestFailure();
+                return;
+              }
+              // Once dispatched, a rejected promise cannot rule out a write.
+              provisionalGuard = undefined;
+              const result = await executeMcpAction(
+                mcpRequest.clientId,
+                mcpRequest.mcp,
+              );
+              const formattedResult = formatMcpToolResultForChat(
+                mcpRequest.clientId,
+                result,
+              );
+              const canForward = await hasMcpAccess(mcpRequest.clientId, turn);
+              const target = findSummarySession(actionSession.id);
+              if (!canForward || !canContinueMcp(target, turn)) {
+                offerLocalMcpResult(formattedResult);
+                return;
+              }
+              await get().onUserInput(formattedResult, [], true, {
+                ...turn,
+                targetSession: target,
+              });
             }
           } catch {
             console.error("[MCP] failed to process a tool message");
@@ -2853,11 +2911,16 @@ export const useChatStore = createPersistStore(
     name: StoreKey.Chat,
     storage: chatPersistStorage,
     version: 3.6,
+    onHydrationError() {
+      if (typeof window === "undefined") return;
+      console.error("[Chat] failed to restore local conversations");
+      useChatStore.setState({ _hasHydrated: false, chatLoadFailed: true });
+    },
     merge(persistedState, currentState) {
       const snapshot = persistedState as
         | Partial<typeof DEFAULT_CHAT_STATE>
         | undefined;
-      if (!snapshot) return currentState;
+      if (!snapshot) return { ...currentState, chatLoadFailed: false };
       // Even a current-version snapshot can contain an interrupted request
       // or a retired preset imported by a previous release.
       const restore = (session: ChatSession) => {
@@ -2867,10 +2930,16 @@ export const useChatStore = createPersistStore(
       };
       snapshot.sessions?.forEach(restore);
       if (snapshot.temporarySession) restore(snapshot.temporarySession);
-      return { ...currentState, ...snapshot, lastInput: "" };
+      return {
+        ...currentState,
+        ...snapshot,
+        chatLoadFailed: false,
+        lastInput: "",
+      };
     },
     partialize(state) {
       const {
+        chatLoadFailed,
         temporarySession,
         lastInput,
         sessionListRevision,

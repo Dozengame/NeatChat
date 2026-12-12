@@ -63,14 +63,16 @@ function useAppBootstrap() {
     window.addEventListener("pagehide", remember);
     return () => window.removeEventListener("pagehide", remember);
   }, [chatStoreHydrated]);
+
+  return chatStoreHydrated;
 }
 
 export function AppPage(props: { isVercel?: boolean }) {
-  useAppBootstrap();
-
+  const ready = useAppBootstrap();
+  const failed = useChatStore((state) => state.chatLoadFailed);
   return (
     <>
-      <Home />
+      <Home chatReady={ready} chatLoadFailed={failed} />
       {props.isVercel && (
         <>
           <Analytics />

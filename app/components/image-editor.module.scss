@@ -1,3 +1,16 @@
+// Let this editor use the space between the shared modal's header and footer.
+.editor-modal > div {
+  display: flex;
+  flex-direction: column;
+
+  > :has(> .image-editor-container) {
+    display: flex;
+    height: 62dvh;
+    min-height: 0;
+    max-height: none;
+  }
+}
+
 .image-editor-container {
   --image-editor-panel-border-color: color-mix(
     in srgb,
@@ -92,6 +105,7 @@
   gap: 14px;
   width: 100%;
   min-width: 0;
+  min-height: 0;
 }
 
 .tools-container {
@@ -115,12 +129,19 @@
 
 .tools-selector,
 .color-picker,
-.brush-size-picker {
+.brush-size-picker,
+.brush-and-view,
+.view-controls {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
+}
+
+.brush-and-view {
+  gap: 12px;
+  justify-content: space-between;
 }
 
 .tool-option,
@@ -157,8 +178,7 @@
     background: var(--image-editor-option-selected-background);
     border-color: var(--image-editor-option-selected-border-color);
     color: var(--image-editor-option-selected-color);
-    box-shadow: inset 0 0 0 1px
-      var(--image-editor-option-selected-shadow-color);
+    box-shadow: inset 0 0 0 1px var(--image-editor-option-selected-shadow-color);
   }
 
   &:focus-visible {
@@ -204,6 +224,17 @@
   }
 }
 
+.view-controls .tool-option {
+  padding: 0;
+  font-size: 14px;
+
+  &:disabled {
+    opacity: 0.4;
+    cursor: default;
+    background: transparent;
+  }
+}
+
 .size-dot {
   width: var(--size-dot);
   height: var(--size-dot);
@@ -216,17 +247,18 @@
 .canvas-container {
   box-sizing: border-box;
   display: flex;
-  align-items: flex-start;
+  flex: 1;
+  container-type: size;
+  align-items: center;
   justify-content: center;
   width: 100%;
   min-width: 0;
+  min-height: 0;
   padding: 14px;
-  overflow: auto;
-  max-height: 60vh;
+  overflow: hidden;
   border: 1px solid var(--image-editor-panel-border-color);
   border-radius: var(--image-editor-panel-radius);
-  background:
-    linear-gradient(
+  background: linear-gradient(
       45deg,
       var(--image-editor-canvas-grid-color) 25%,
       transparent 25%
@@ -258,11 +290,24 @@
     background-color 0.16s ease,
     border-color 0.16s ease,
     box-shadow 0.16s ease;
+
+  &[data-zoomed="true"] {
+    align-items: flex-start;
+    justify-content: flex-start;
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
 }
 
 .editor-canvas {
   box-sizing: border-box;
+  flex: none;
+  margin: auto;
+  // Match the canvas box to the visible image, with no letterboxing inside it.
+  --fit-width: min(100cqw, 100cqh * var(--image-ratio));
+  width: var(--fit-width);
   max-width: 100%;
+  max-height: 100%;
   height: auto;
   display: block;
   border-radius: var(--image-editor-canvas-radius);
@@ -274,6 +319,20 @@
   transition:
     background-color 0.16s ease,
     box-shadow 0.16s ease;
+
+  [data-zoomed="true"] > & {
+    width: calc(2 * var(--fit-width));
+    max-width: 200%;
+    max-height: 200%;
+  }
+
+  &[data-panning="true"] {
+    cursor: grab;
+
+    &:active {
+      cursor: grabbing;
+    }
+  }
 }
 
 :global(.dark) .image-editor-container {
@@ -465,6 +524,10 @@
 }
 
 @media screen and (max-width: 600px) {
+  .editor-modal > div {
+    --modal-padding: 12px;
+  }
+
   .image-editor-container {
     gap: 12px;
   }
@@ -495,13 +558,34 @@
   }
 
   .canvas-container {
-    max-height: 52vh;
     padding: 10px;
     border-radius: var(--image-editor-panel-radius);
   }
 
   .editor-canvas {
     border-radius: var(--image-editor-canvas-radius);
+  }
+}
+
+@media screen and (max-width: 375px) {
+  .editor-modal .editor-action {
+    padding-inline: 7px;
+  }
+}
+
+@media screen and (max-height: 540px) {
+  .editor-modal > div {
+    --modal-padding: 8px;
+  }
+
+  .tools-container {
+    flex-flow: row nowrap;
+    overflow-x: auto;
+    padding: 6px;
+
+    > div {
+      flex: none;
+    }
   }
 }
 
