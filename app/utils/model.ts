@@ -1,4 +1,5 @@
 import { DEFAULT_MODELS, ServiceProvider } from "../constant";
+import { isGpt6Model } from "./openai-responses";
 import { LLMModel } from "../client/types";
 
 const CustomSeq = {
@@ -86,7 +87,8 @@ export function collectModelTable(
   // server custom models
   customModels
     .split(",")
-    .filter((v) => !!v && v.length > 0)
+    .map((v) => v.trim())
+    .filter(Boolean)
     .forEach((m) => {
       const available = !m.startsWith("-");
       const nameConfig =
@@ -127,7 +129,10 @@ export function collectModelTable(
         if (count === 0) {
           let [customModelName, customProviderName] = getModelProvider(name);
           const provider = customProvider(
-            customProviderName || customModelName,
+            customProviderName ||
+              (isGpt6Model(customModelName)
+                ? ServiceProvider.OpenAI
+                : customModelName),
           );
           // swap name and displayName for bytedance
           if (displayName && provider.providerName == "ByteDance") {
@@ -155,8 +160,10 @@ function collectModelTableWithDefaultModel(
   let modelTable = collectModelTable(models, customModels);
   if (defaultModel && defaultModel !== "") {
     if (defaultModel.includes("@")) {
-      if (defaultModel in modelTable) {
-        modelTable[defaultModel].isDefault = true;
+      const [name, provider] = getModelProvider(defaultModel);
+      const key = name + "@" + provider?.toLowerCase();
+      if (modelTable[key]?.available) {
+        modelTable[key].isDefault = true;
       }
     } else {
       for (const key of Object.keys(modelTable)) {

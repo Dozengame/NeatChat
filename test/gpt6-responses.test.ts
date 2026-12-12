@@ -156,7 +156,7 @@ describe("GPT-6 Responses compatibility", () => {
       modelConfig: config(model, {
         reasoningEffort: "max",
         reasoningMode: "pro",
-        reasoningContext: "all_turns",
+        reasoningContext: "auto",
         inputImageDetail: "original",
         max_output_tokens: 999999,
         temperature: 0.6,
@@ -178,7 +178,7 @@ describe("GPT-6 Responses compatibility", () => {
     expect(result.reasoning).toEqual({
       effort: "max",
       mode: "pro",
-      context: "all_turns",
+
       summary: "auto",
     });
     expect(result.include).toEqual(["reasoning.encrypted_content"]);
@@ -232,7 +232,13 @@ describe("GPT-6 Responses compatibility", () => {
         max_output_tokens: 500000,
       };
       const original = JSON.stringify(body);
-      const result = enforceLockedOpenAIResponsesPolicy(body, policy);
+      expect(() => enforceLockedOpenAIResponsesPolicy(body, policy)).toThrow(
+        "reasoning.effort",
+      );
+      const result = enforceLockedOpenAIResponsesPolicy(
+        { ...body, reasoning: { ...body.reasoning, effort: "low" } },
+        policy,
+      );
       expect(result.reasoning).toEqual({ effort: "low", summary: "auto" });
       for (const field of ["temperature", "top_p", "logprobs", "top_logprobs"])
         expect(result[field]).toBeUndefined();
@@ -242,11 +248,17 @@ describe("GPT-6 Responses compatibility", () => {
     },
   );
 
-  test("normalizes Astra none before locked policy can reintroduce sampling", () => {
+  test("rejects explicit Astra none before locked policy can reintroduce sampling", () => {
+    expect(() =>
+      enforceLockedOpenAIResponsesPolicy(
+        { model: "gpt-6-astra", reasoning: { effort: "none" } },
+        policy,
+      ),
+    ).toThrow("reasoning.effort");
     const result = enforceLockedOpenAIResponsesPolicy(
       {
         model: "gpt-6-astra",
-        reasoning: { effort: "none" },
+        reasoning: { effort: "low" },
         temperature: 1,
         include: ["message.output_text.logprobs"],
       },

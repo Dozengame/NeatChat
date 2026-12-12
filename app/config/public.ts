@@ -4,8 +4,7 @@ import {
   clampOpenAIResponsesMaxOutputTokens,
   getConfiguredOpenAIResponsesReasoningEffort,
   getConfiguredOpenAIResponsesReasoningEfforts,
-  getOpenAIResponsesDeploymentContext,
-  isOpenAIResponsesAdvancedModelConfig,
+  resolveOpenAIConfig,
   getMaxOutputTokensForReasoningEffort,
   normalizeOpenAIResponsesReasoningEffort,
   normalizeReasoningEffortModelKey,
@@ -34,6 +33,51 @@ export function publicConfigHeaders() {
   };
 }
 
+// The allowed catalogue can replace DEFAULT_MODEL. Both the UI and the
+// GPT-5.6 proxy need the scalar effort of that effective default model.
+export function resolvePublicModelDefaults(
+  serverConfig: ReturnType<typeof getServerSideConfig>,
+) {
+  const allowedModels = deriveAllowedModels({
+    webuiAllowedModels: serverConfig.webuiAllowedModels,
+    customModels: serverConfig.customModels || process.env.CUSTOM_MODELS || "",
+  });
+  const [requestedModel, requestedProviderName] = splitModelRef(
+    serverConfig.defaultModel || `${OPENAI_RESPONSES_DEFAULT_MODEL}@OpenAI`,
+  );
+  const forcedModelRef = resolveAllowedModelRef({
+    model: requestedModel,
+    providerName: requestedProviderName || ServiceProvider.OpenAI,
+    allowedModels,
+    fallbackModelRef: `${OPENAI_RESPONSES_DEFAULT_MODEL}@OpenAI`,
+  });
+  const [model, providerName] = splitModelRef(forcedModelRef);
+  // The server scalar already includes the requested model's fallback.
+  // Explicit scalar and per-model choices are both in the defaults map.
+  const sameTarget =
+    model === requestedModel && providerName === requestedProviderName;
+  const reasoningEffort: OpenAIResponsesReasoningEffort =
+    resolveOpenAIResponsesReasoningEffortDefault({
+      model,
+      providerName,
+      defaults: serverConfig.openaiReasoningEffortDefaults,
+    }) ??
+    normalizeOpenAIResponsesReasoningEffort(
+      sameTarget ? serverConfig.openaiReasoningEffort : undefined,
+      model,
+    );
+  return {
+    allowedModels,
+    model,
+    providerName,
+    reasoningEffort,
+    legacyDefaultModel:
+      sameTarget && serverConfig.defaultModel
+        ? serverConfig.defaultModel
+        : forcedModelRef,
+  };
+}
+
 export function buildPublicAppConfig(now = new Date()): PublicAppConfig {
   const serverConfig = getServerSideConfig();
   const updateAnnouncementInput = parseUpdateAnnouncementJson(
@@ -46,41 +90,43 @@ export function buildPublicAppConfig(now = new Date()): PublicAppConfig {
         hash: hashPublicConfig(updateAnnouncementInput),
       }
     : undefined;
-  const allowedModels = deriveAllowedModels({
-    webuiAllowedModels: serverConfig.webuiAllowedModels,
-    customModels: serverConfig.customModels || process.env.CUSTOM_MODELS || "",
-  });
+  const {
+    allowedModels,
+    model,
+    providerName,
+    reasoningEffort,
+    legacyDefaultModel,
+  } = resolvePublicModelDefaults(serverConfig);
+  // Report disagreements without exposing private model aliases or URLs.
+  if (
+    serverConfig.webuiAllowedModels?.trim() &&
+    serverConfig.customModels?.trim()
+  ) {
+    const catalogue = deriveAllowedModels({
+      customModels: serverConfig.customModels,
+    });
+    const unavailable = allowedModels.filter((ref) => !catalogue.includes(ref));
+    const hidden = catalogue.filter((ref) => !allowedModels.includes(ref));
+    if (unavailable.length || hidden.length)
+      console.warn("[Config] WEBUI_ALLOWED_MODELS and CUSTOM_MODELS differ", {
+        unavailable: unavailable.length,
+        hidden: hidden.length,
+      });
+  }
   const lockedFields = resolveLockedFields({
     webuiLockedFields: serverConfig.webuiLockedFields,
     hasForcedMaxOutputTokens:
       typeof serverConfig.openaiMaxOutputTokens === "number",
   });
-  const [requestedModel, requestedProviderName] = splitModelRef(
-    serverConfig.defaultModel || `${OPENAI_RESPONSES_DEFAULT_MODEL}@OpenAI`,
-  );
-  const forcedModelRef = resolveAllowedModelRef({
-    model: requestedModel,
-    providerName: requestedProviderName || ServiceProvider.OpenAI,
-    allowedModels,
-    fallbackModelRef: `${OPENAI_RESPONSES_DEFAULT_MODEL}@OpenAI`,
-  });
-  const [model, providerName] = splitModelRef(forcedModelRef);
   const configuredReasoningContext = serverConfig.openaiReasoningContext;
-  const reasoningContext = isOpenAIResponsesAdvancedModelConfig({
-    model,
-    providerName,
-  })
-    ? getOpenAIResponsesDeploymentContext(model, configuredReasoningContext)
-    : configuredReasoningContext;
-  const reasoningEffort = (resolveOpenAIResponsesReasoningEffortDefault({
-    model,
-    providerName,
-    defaults: serverConfig.openaiReasoningEffortDefaults,
-  }) ??
-    normalizeOpenAIResponsesReasoningEffort(
-      serverConfig.openaiReasoningEffort,
+  const configuredReasoningMode = serverConfig.openaiReasoningMode;
+  const { context: reasoningContext, mode: reasoningMode } =
+    resolveOpenAIConfig({
       model,
-    )) as OpenAIResponsesReasoningEffort;
+      providerName,
+      reasoningMode: configuredReasoningMode,
+      reasoningContext: configuredReasoningContext,
+    });
   const configuredReasoningEfforts =
     parseOpenAIResponsesReasoningEffortAllowlist(
       serverConfig.webuiAllowedReasoningEfforts,
@@ -168,7 +214,7 @@ export function buildPublicAppConfig(now = new Date()): PublicAppConfig {
       temperature: serverConfig.defaultTemperature,
       max_output_tokens: defaultMaxOutputTokens,
       reasoningEffort,
-      reasoningMode: serverConfig.openaiReasoningMode,
+      reasoningMode,
       reasoningContext,
       inputImageDetail: serverConfig.openaiInputImageDetail,
       promptCacheMode: serverConfig.openaiPromptCacheMode,
@@ -194,9 +240,7 @@ export function buildPublicAppConfig(now = new Date()): PublicAppConfig {
       apiKeyLocked: lockedFields.includes("apiKey"),
       temperature: serverConfig.defaultTemperature,
       ...(lockedFields.includes("reasoningEffort") ? { reasoningEffort } : {}),
-      ...(lockedFields.includes("reasoningMode")
-        ? { reasoningMode: serverConfig.openaiReasoningMode }
-        : {}),
+      ...(lockedFields.includes("reasoningMode") ? { reasoningMode } : {}),
       ...(lockedFields.includes("reasoningContext")
         ? { reasoningContext }
         : {}),
@@ -218,6 +262,8 @@ export function buildPublicAppConfig(now = new Date()): PublicAppConfig {
     reasoningEffortAllowlist: configuredReasoningEfforts,
     reasoningEffortDefaults: serverConfig.openaiReasoningEffortDefaults,
     configuredReasoningContext,
+    configuredReasoningMode,
+    openaiDisabledFeatures: serverConfig.openaiDisabledFeatures,
     lockedFields,
     serverFlags: {
       needCode: serverConfig.needCode,
@@ -231,9 +277,9 @@ export function buildPublicAppConfig(now = new Date()): PublicAppConfig {
     legacy: {
       customModels:
         serverConfig.customModels || process.env.CUSTOM_MODELS || "",
-      defaultModel: serverConfig.defaultModel,
+      defaultModel: legacyDefaultModel,
       defaultTemperature: serverConfig.defaultTemperature,
-      openaiReasoningEffort: serverConfig.openaiReasoningEffort,
+      openaiReasoningEffort: reasoningEffort,
       openaiMaxOutputTokens: effectiveMaxOutputTokens,
       openaiTextVerbosity: serverConfig.openaiTextVerbosity,
       compressMessageLengthThreshold:

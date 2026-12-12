@@ -1,9 +1,12 @@
 import { estimateTokenLength } from "./token";
+import type { ChatMessage } from "../store/chat-types";
+import { prepareOpenAIResponsesRequest } from "../client/platforms/openai-responses-builder";
 export {
   OPENAI_CONTEXT_WINDOW_TOKENS as OPENAI_GPT_56_CONTEXT_WINDOW_TOKENS,
   OPENAI_INPUT_SAFETY_MARGIN_TOKENS as OPENAI_GPT_56_INPUT_SAFETY_MARGIN_TOKENS,
 } from "./context-budget";
 import {
+  estimateOpenAIRequestTokens,
   OPENAI_CONTEXT_WINDOW_TOKENS,
   OPENAI_INPUT_SAFETY_MARGIN_TOKENS,
 } from "./context-budget";
@@ -12,6 +15,38 @@ import {
   getOpenAIResponsesModelCapabilities,
   OPENAI_GPT_56_MAX_OUTPUT_TOKENS,
 } from "./openai-responses";
+
+type HistoryRequest = Omit<
+  Parameters<typeof prepareOpenAIResponsesRequest>[0],
+  "historyScope" | "messages"
+>;
+
+export function openAIHistoryScope(
+  sessionId: string,
+  clearIndex: number | undefined,
+  cursor: number,
+) {
+  return JSON.stringify([sessionId, clearIndex ?? 0, cursor]);
+}
+
+export function createOpenAIHistoryMeter(
+  request: HistoryRequest,
+  pending: ChatMessage | undefined,
+) {
+  return (messages: ChatMessage[], historyScope: string) => {
+    const { payload, priorInputTokens, reasoningTokenCounts } =
+      prepareOpenAIResponsesRequest({
+        ...request,
+        historyScope,
+        messages: pending ? messages.concat(pending) : messages,
+      });
+    return estimateOpenAIRequestTokens(
+      payload,
+      priorInputTokens,
+      reasoningTokenCounts,
+    );
+  };
+}
 
 type OpenAIHistoryMessage = {
   role?: string;

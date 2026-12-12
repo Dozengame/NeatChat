@@ -23,6 +23,9 @@ export interface ModelTestResult {
   error?: any;
   timeout?: boolean;
   cancelled?: boolean;
+  reachable?: boolean;
+  generated?: boolean;
+  capabilitiesTested?: boolean;
 }
 
 // 测试模型可用性

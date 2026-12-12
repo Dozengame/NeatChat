@@ -153,6 +153,9 @@ function useSettingsView() {
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [showCustomInstructionsModal, setShowCustomInstructionsModal] =
     useState(false);
+  const [instructionsBeforeReset, setInstructionsBeforeReset] = useState<
+    string | null
+  >(null);
   const customInstructionsDialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -228,12 +231,42 @@ function useSettingsView() {
   const customCount = promptStore.getUserPrompts().length ?? 0;
   const customInstructionsDescriptionId =
     "settings-custom-instructions-description";
+  const dialogInstructionsDescriptionId =
+    "dialog-custom-instructions-description";
   const customInstructions = getCustomInstructions(config);
   function setCustomInstructionsOverride(value: string | null) {
+    setInstructionsBeforeReset(
+      value === null ? config.customInstructionsOverride : null,
+    );
     updateConfig((state) => {
       state.customInstructionsOverride = value;
     });
   }
+  const canUndoReset =
+    config.customInstructionsOverride === null &&
+    instructionsBeforeReset !== null;
+  const resetLabel = canUndoReset
+    ? Locale.Settings.CustomInstructions.Content.UndoReset
+    : Locale.Settings.CustomInstructions.Content.Reset;
+  const resetInstructions = (
+    <IconButton
+      key="reset"
+      className={styles["custom-instructions-edit-button"]}
+      aria={resetLabel}
+      icon={<ResetIcon />}
+      text={resetLabel}
+      bordered
+      disabled={
+        !config.enableCustomInstructions ||
+        (config.customInstructionsOverride === null && !canUndoReset)
+      }
+      onClick={() =>
+        setCustomInstructionsOverride(
+          canUndoReset ? instructionsBeforeReset : null,
+        )
+      }
+    />
+  );
   const customInstructionsDescription =
     Locale.Settings.CustomInstructions.Content.SubTitle(
       customInstructions.length,
@@ -1347,19 +1380,7 @@ function useSettingsView() {
                           disabled={!config.enableCustomInstructions}
                           onClick={() => setShowCustomInstructionsModal(true)}
                         />
-                        <IconButton
-                          className={styles["custom-instructions-edit-button"]}
-                          aria={
-                            Locale.Settings.CustomInstructions.Content.Reset
-                          }
-                          icon={<ResetIcon />}
-                          text={
-                            Locale.Settings.CustomInstructions.Content.Reset
-                          }
-                          bordered
-                          disabled={config.customInstructionsOverride === null}
-                          onClick={() => setCustomInstructionsOverride(null)}
-                        />
+                        {resetInstructions}
                       </div>
                       <span
                         id={customInstructionsDescriptionId}
@@ -1613,7 +1634,16 @@ function useSettingsView() {
               title={Locale.Settings.CustomInstructions.Content.Title}
               defaultMax
               onClose={() => setShowCustomInstructionsModal(false)}
+              footer={
+                <span
+                  id={dialogInstructionsDescriptionId}
+                  className={styles["custom-instructions-counter"]}
+                >
+                  {customInstructionsDescription}
+                </span>
+              }
               actions={[
+                resetInstructions,
                 <IconButton
                   key="done"
                   icon={<ConfirmIcon />}
@@ -1626,7 +1656,7 @@ function useSettingsView() {
             >
               <Input
                 aria-label={Locale.Settings.CustomInstructions.Content.Title}
-                aria-describedby={customInstructionsDescriptionId}
+                aria-describedby={dialogInstructionsDescriptionId}
                 className={`${styles["custom-instructions-input"]} ${styles["custom-instructions-modal-input"]}`}
                 value={customInstructions}
                 maxLength={CUSTOM_INSTRUCTIONS_MAX_LENGTH}

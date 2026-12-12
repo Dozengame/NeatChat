@@ -6,8 +6,12 @@ import {
   clampOpenAIResponsesMaxOutputTokens,
   cloneOpenAIResponsesInput,
   isGpt6Model,
-  isGpt62Model,
+  resolveOpenAIConfig,
+  withLockedEffortUpdate,
+  isOpenAIResponsesReasoningEffortForModel,
+  type OpenAIDisabledFeatures,
   getConfiguredOpenAIResponsesReasoningEffort,
+  type OpenAIResponsesReasoningEffort,
   type OpenAIResponsesReasoningEffortDefaults,
   normalizeOpenAIResponsesReasoningEffort,
   supportsOpenAIResponsesAdvancedFeatures,
@@ -22,8 +26,9 @@ import {
 
 export type OpenAIResponsesAdminPolicy = {
   lockedFields: readonly string[];
+  disabledFeatures?: OpenAIDisabledFeatures;
   temperature?: number;
-  reasoningEffort?: string;
+  reasoningEffort?: OpenAIResponsesReasoningEffort;
   reasoningEffortDefaults?: OpenAIResponsesReasoningEffortDefaults;
   textVerbosity: OpenAIResponsesTextVerbosity;
   maxOutputTokens?: number;
@@ -38,6 +43,13 @@ type JsonRecord = Record<string, unknown>;
 
 function isRecord(value: unknown): value is JsonRecord {
   return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+export class OpenAIUnsupportedParameterError extends Error {
+  constructor(field: string) {
+    super("Unsupported Responses parameter for the selected model: " + field);
+    this.name = "OpenAIUnsupportedParameterError";
+  }
 }
 
 export class OpenAIConfigurationUpdateError extends Error {
@@ -57,21 +69,61 @@ export function enforceLockedOpenAIResponsesPolicy<T extends JsonRecord>(
   if (!supportsOpenAIResponsesAdvancedFeatures(model)) return body;
 
   const lockedFields = new Set(policy.lockedFields);
+  const requestMode =
+    isRecord(body.reasoning) && body.reasoning.mode === "pro"
+      ? "pro"
+      : "standard";
+  const effective = resolveOpenAIConfig(
+    {
+      model,
+      reasoningEffort: policy.reasoningEffort,
+      reasoningMode: lockedFields.has("reasoningMode")
+        ? policy.reasoningMode
+        : requestMode,
+    },
+    policy.disabledFeatures,
+  );
+  const caps = effective.caps;
+  if (caps && !caps.supportsUltrafast && body.service_tier === "ultrafast")
+    throw new OpenAIUnsupportedParameterError("service_tier");
+  const checkEffort = (effort: unknown) => {
+    if (
+      caps &&
+      effort !== undefined &&
+      (typeof effort !== "string" ||
+        !isOpenAIResponsesReasoningEffortForModel(effort, model))
+    )
+      throw new OpenAIUnsupportedParameterError("reasoning.effort");
+  };
+  if (caps && body.reasoning !== undefined && !isRecord(body.reasoning))
+    throw new OpenAIUnsupportedParameterError("reasoning");
   // Reject explicit unverified settings even when the administrator locks auto.
   if (isRecord(body.reasoning)) {
+    checkEffort(body.reasoning.effort);
+    if (
+      caps &&
+      body.reasoning.mode !== undefined &&
+      body.reasoning.mode !== "standard" &&
+      !(body.reasoning.mode === "pro" && caps.supportsPro)
+    )
+      throw new OpenAIUnsupportedParameterError("reasoning.mode");
+    if (caps && body.reasoning.experimental !== undefined)
+      throw new OpenAIUnsupportedParameterError("reasoning.experimental");
     assertOpenAIResponsesReasoningContext(
       model,
       body.reasoning.context as string | undefined,
     );
   }
   let result: JsonRecord = { ...body };
+  // GPT-6 resolves the lock per target. GPT-5.6 inherits the public default
+  // projected onto its supported efforts, as in the summary request resolver.
   const lockedEffort = lockedFields.has("reasoningEffort")
-    ? policy.reasoningEffortDefaults
+    ? isGpt6Model(model)
       ? getConfiguredOpenAIResponsesReasoningEffort(
           model,
           policy.reasoningEffortDefaults,
         )
-      : normalizeOpenAIResponsesReasoningEffort(policy.reasoningEffort, model)
+      : effective.effort
     : undefined;
   if (isGpt6Model(model)) {
     const reasoning = isRecord(body.reasoning) ? { ...body.reasoning } : {};
@@ -109,6 +161,11 @@ export function enforceLockedOpenAIResponsesPolicy<T extends JsonRecord>(
         model,
       );
     }
+  } else if (lockedEffort) {
+    result.reasoning = {
+      ...(isRecord(body.reasoning) ? body.reasoning : {}),
+      effort: lockedEffort,
+    };
   }
 
   if (lockedFields.has("temperature")) {
@@ -154,7 +211,7 @@ export function enforceLockedOpenAIResponsesPolicy<T extends JsonRecord>(
   ) {
     const reasoning = isRecord(result.reasoning) ? { ...result.reasoning } : {};
     if (lockedFields.has("reasoningMode")) {
-      reasoning.mode = policy.reasoningMode;
+      reasoning.mode = effective.mode;
     }
     if (lockedFields.has("reasoningContext")) {
       reasoning.context = getOpenAIResponsesDeploymentContext(
@@ -175,7 +232,14 @@ export function enforceLockedOpenAIResponsesPolicy<T extends JsonRecord>(
   }
 
   const cacheModeLocked = lockedFields.has("promptCacheMode");
-  if (cacheModeLocked) {
+  if (!effective.cacheOptions) {
+    delete result.prompt_cache_options;
+    delete result.prompt_cache_key;
+    result.input = cloneOpenAIResponsesInput(result.input);
+    visitOpenAIResponsesInputParts(result.input, (part) => {
+      delete part.prompt_cache_breakpoint;
+    });
+  } else if (cacheModeLocked) {
     result = applyOpenAIResponsesPromptCachePolicy(result, {
       mode: policy.promptCacheMode,
       key:
@@ -186,6 +250,7 @@ export function enforceLockedOpenAIResponsesPolicy<T extends JsonRecord>(
   }
 
   if (
+    effective.cacheOptions &&
     lockedFields.has("promptCacheKey") &&
     !(cacheModeLocked && policy.promptCacheMode === "disabled")
   ) {
@@ -198,24 +263,34 @@ export function enforceLockedOpenAIResponsesPolicy<T extends JsonRecord>(
   }
 
   if (
-    isGpt62Model(model) &&
+    effective.canUpdate &&
     lockedEffort &&
     result.previous_response_id &&
     typeof result.input === "string"
   ) {
     result.input = [{ role: "user", content: result.input }];
   }
-  if (isGpt62Model(model) && Array.isArray(result.input)) {
-    const pro = isRecord(result.reasoning) && result.reasoning.mode === "pro";
+  if ((caps || lockedEffort) && Array.isArray(result.input)) {
+    const supportsUpdate = effective.canUpdate;
     const multiAgent =
       isRecord(result.multi_agent) && result.multi_agent.enabled === true;
     const items = result.input.map((item) => {
-      if (!isRecord(item) || item.type !== "configuration_update") return item;
-      if (pro || multiAgent || result.truncation === "auto") {
+      if (!isRecord(item)) throw new OpenAIUnsupportedParameterError("input");
+      if (item.type !== "configuration_update") return item;
+      if (!supportsUpdate || multiAgent || result.truncation === "auto") {
         throw new OpenAIConfigurationUpdateError();
       }
+      if (
+        item.reasoning !== undefined &&
+        (!isRecord(item.reasoning) ||
+          Object.keys(item.reasoning).some((field) => field !== "effort"))
+      )
+        throw new OpenAIUnsupportedParameterError(
+          "configuration_update.reasoning",
+        );
       if (!isRecord(item.reasoning) || item.reasoning.effort === undefined)
         return item;
+      checkEffort(item.reasoning.effort);
       return {
         ...item,
         reasoning: {
@@ -231,34 +306,18 @@ export function enforceLockedOpenAIResponsesPolicy<T extends JsonRecord>(
         },
       };
     });
-    // A prior response may contain an effort update from before an admin lock.
-    // Keep the server's locked value effective for an opaque stored chain.
-    if (
+    result.input =
+      supportsUpdate &&
       lockedEffort &&
       result.previous_response_id &&
-      !pro &&
       !multiAgent &&
-      result.truncation !== "auto" &&
-      !items.some(
-        (item) =>
-          isRecord(item) &&
-          item.type === "configuration_update" &&
-          isRecord(item.reasoning) &&
-          item.reasoning.effort === lockedEffort,
-      )
-    ) {
-      const userIndex = items.findIndex(
-        (item) => isRecord(item) && item.role === "user",
-      );
-      items.splice(userIndex < 0 ? items.length : userIndex, 0, {
-        type: "configuration_update",
-        reasoning: { effort: lockedEffort },
-      });
-    }
-    result.input = items;
+      result.truncation !== "auto"
+        ? withLockedEffortUpdate(items, lockedEffort)
+        : items;
   }
 
   if (isRecord(result.reasoning)) {
+    if (caps?.supportsPro === false) delete result.reasoning.mode;
     assertOpenAIResponsesReasoningContext(
       model,
       result.reasoning.context as string | undefined,

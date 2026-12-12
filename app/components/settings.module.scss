@@ -2094,6 +2094,15 @@
   resize: vertical;
 }
 
+.custom-instructions-counter {
+  align-self: center;
+  margin-right: auto;
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
 .custom-instructions-status {
   position: absolute;
   width: 1px;

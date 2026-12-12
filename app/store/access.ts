@@ -18,7 +18,11 @@ import {
   CHATGLM_BASE_URL,
 } from "../constant";
 import { getClientConfig } from "../config/client";
-import { DEFAULT_CONTEXT_BUDGET_TOKENS } from "../utils/context-budget";
+import {
+  MODEL_CONFIG_FIELDS,
+  getServerModelConfig,
+  reconcileModelConfig,
+} from "../utils/server-model-defaults";
 import { createPersistStore } from "../utils/store";
 import { ensure } from "../utils/clone";
 import {
@@ -36,15 +40,8 @@ import {
   type PublicAppConfig,
 } from "../utils/public-app-config";
 import {
-  applyConfiguredOpenAIResponsesReasoningEffortDefault,
-  applyOpenAIResponsesModelConstraints,
-  getOpenAIResponsesDeploymentContext,
-  isGpt62Model,
-  isOpenAIResponsesAdvancedModelConfig,
-  isOpenAIResponsesReasoningContextSupported,
+  isGpt6Model,
   getMaxOutputTokensForReasoningEffort,
-  OPENAI_RESPONSES_DEFAULT_MODEL,
-  resolveOpenAIResponsesReasoningEffortDefault,
 } from "../utils/openai-responses";
 import {
   getAccessCodeValidationServerId,
@@ -187,26 +184,7 @@ export function sanitizeAccessPersistedState<T extends Record<string, any>>(
   };
 }
 
-export const MODEL_CONFIG_FIELDS = [
-  "model",
-  "providerName",
-  "temperature",
-  "max_output_tokens",
-  "reasoningEffort",
-  "reasoningMode",
-  "reasoningContext",
-  "inputImageDetail",
-  "promptCacheMode",
-  "promptCacheKey",
-  "textVerbosity",
-  "compressMessageLengthThreshold",
-  "historyMessageCount",
-  "contextBudgetTokens",
-  "sendMemory",
-  "enableInjectSystemPrompts",
-  "template",
-  "store",
-] as const;
+export { MODEL_CONFIG_FIELDS } from "../utils/server-model-defaults";
 
 function publicConfigToAccessState(config: PublicAppConfig) {
   return {
@@ -227,65 +205,6 @@ function publicConfigToAccessState(config: PublicAppConfig) {
     lockedFields: config.lockedFields,
     serverConfigSnapshot: config,
   };
-}
-
-function getServerModelConfig(publicConfig: PublicAppConfig) {
-  const modelRef = resolveAllowedModelRef({
-    model: publicConfig.forced.model ?? publicConfig.defaults.model,
-    providerName:
-      publicConfig.forced.providerName ?? publicConfig.defaults.providerName,
-    allowedModels: publicConfig.allowedModels,
-    fallbackModelRef: `${OPENAI_RESPONSES_DEFAULT_MODEL}@OpenAI`,
-  });
-  const [model, providerName] = splitModelRef(modelRef);
-  const configuredReasoningEffort =
-    resolveOpenAIResponsesReasoningEffortDefault({
-      model,
-      providerName,
-      defaults: publicConfig.reasoningEffortDefaults,
-    }) ??
-    publicConfig.forced.reasoningEffort ??
-    publicConfig.defaults.reasoningEffort;
-  const configuredMaxOutputTokens =
-    publicConfig.forced.max_output_tokens ??
-    (publicConfig.reasoningEffortDefaults && configuredReasoningEffort
-      ? getMaxOutputTokensForReasoningEffort(configuredReasoningEffort)
-      : publicConfig.defaults.max_output_tokens);
-
-  return {
-    model,
-    providerName,
-    temperature:
-      publicConfig.forced.temperature ?? publicConfig.defaults.temperature,
-    max_output_tokens: configuredMaxOutputTokens,
-    reasoningEffort: configuredReasoningEffort,
-    reasoningMode:
-      publicConfig.forced.reasoningMode ?? publicConfig.defaults.reasoningMode,
-    reasoningContext:
-      publicConfig.forced.reasoningContext ??
-      publicConfig.defaults.reasoningContext,
-    inputImageDetail:
-      publicConfig.forced.inputImageDetail ??
-      publicConfig.defaults.inputImageDetail,
-    promptCacheMode:
-      publicConfig.forced.promptCacheMode ??
-      publicConfig.defaults.promptCacheMode,
-    promptCacheKey:
-      publicConfig.forced.promptCacheKey ??
-      publicConfig.defaults.promptCacheKey,
-    textVerbosity:
-      publicConfig.forced.textVerbosity ?? publicConfig.defaults.textVerbosity,
-    compressMessageLengthThreshold:
-      publicConfig.defaults.compressMessageLengthThreshold,
-    historyMessageCount: publicConfig.defaults.historyMessageCount,
-    contextBudgetTokens:
-      publicConfig.defaults.contextBudgetTokens ??
-      DEFAULT_CONTEXT_BUDGET_TOKENS,
-    sendMemory: publicConfig.defaults.sendMemory,
-    enableInjectSystemPrompts: publicConfig.defaults.enableInjectSystemPrompts,
-    template: publicConfig.defaults.template,
-    store: publicConfig.defaults.store ?? false,
-  } as Partial<ModelConfig>;
 }
 
 function setFieldMeta(
@@ -337,50 +256,6 @@ function isAllowedModel(
   return !!ref && publicConfig.allowedModels.includes(ref);
 }
 
-function applyDeploymentReasoningContext(
-  config: ModelConfig,
-  meta: ModelConfigMeta,
-  original: ModelConfig,
-  originalMeta: ModelConfigMeta | undefined,
-  deployment: PublicAppConfig,
-) {
-  if (!isOpenAIResponsesAdvancedModelConfig(config)) return;
-  const originalField = originalMeta?.reasoningContext;
-  // Preserve an invalid explicit import only while the administrator leaves
-  // this field editable; an active lock must replace the stale preference.
-  if (
-    !isPublicConfigFieldLocked(deployment, "reasoningContext") &&
-    isGpt62Model(config.model) &&
-    fullModelRef(config) === fullModelRef(original) &&
-    (originalField?.source === "user_override" ||
-      originalField?.source === "conversation_override") &&
-    !isOpenAIResponsesReasoningContextSupported(
-      config.model,
-      original.reasoningContext,
-    )
-  ) {
-    config.reasoningContext = original.reasoningContext;
-    meta.reasoningContext = originalField;
-    return;
-  }
-  const source = meta.reasoningContext?.source;
-  const inherited =
-    source === "admin_forced" ||
-    source === "server_default" ||
-    source === "fallback";
-  if (!inherited) return;
-  const configured =
-    deployment.configuredReasoningContext ??
-    deployment.forced.reasoningContext ??
-    deployment.defaults.reasoningContext;
-  if (configured !== undefined) {
-    config.reasoningContext = getOpenAIResponsesDeploymentContext(
-      config.model,
-      configured,
-    );
-  }
-}
-
 export function applyPublicAppConfig(publicConfig: PublicAppConfig) {
   hasFetchedConfig = true;
 
@@ -417,8 +292,7 @@ export function applyPublicAppConfig(publicConfig: PublicAppConfig) {
       if (
         fieldHasUserOverride(modelConfigMeta, field) ||
         (field === "historyMessageCount" &&
-          (fieldSource === "admin_forced" ||
-            fieldSource === "conversation_override"))
+          fieldSource === "conversation_override")
       ) {
         continue;
       }
@@ -502,19 +376,7 @@ export function applyPublicAppConfig(publicConfig: PublicAppConfig) {
       );
     }
 
-    applyConfiguredOpenAIResponsesReasoningEffortDefault({
-      config: modelConfig,
-      configMeta: modelConfigMeta,
-      defaults: publicConfig.reasoningEffortDefaults,
-    });
-    applyDeploymentReasoningContext(
-      modelConfig,
-      modelConfigMeta,
-      state.modelConfig,
-      state.modelConfigMeta,
-      publicConfig,
-    );
-    applyOpenAIResponsesModelConstraints(modelConfig);
+    reconcileModelConfig(modelConfig, modelConfigMeta, publicConfig);
 
     return {
       customModels: publicConfig.legacy.customModels,
@@ -558,14 +420,11 @@ export function applyPublicAppConfig(publicConfig: PublicAppConfig) {
           !session.mask.syncGlobalConfig &&
           (field === "historyMessageCount" ||
             field === "contextBudgetTokens" ||
+            (field === "reasoningMode" && isGpt6Model(modelConfig.model)) ||
             field === "reasoningContext")
         ) {
           const source = modelConfigMeta[field]?.source;
-          if (
-            source === "user_override" ||
-            source === "conversation_override" ||
-            (field === "historyMessageCount" && source === "admin_forced")
-          )
+          if (source === "user_override" || source === "conversation_override")
             continue;
           const previousDefault =
             (field === "reasoningContext"
@@ -703,19 +562,23 @@ export function applyPublicAppConfig(publicConfig: PublicAppConfig) {
         );
       }
 
-      applyConfiguredOpenAIResponsesReasoningEffortDefault({
-        config: modelConfig,
-        configMeta: modelConfigMeta,
-        defaults: publicConfig.reasoningEffortDefaults,
-      });
-      applyDeploymentReasoningContext(
-        modelConfig,
-        modelConfigMeta,
-        session.mask.modelConfig,
-        session.mask.modelConfigMeta,
-        publicConfig,
-      );
-      applyOpenAIResponsesModelConstraints(modelConfig);
+      if (session.mask.syncGlobalConfig) {
+        modelConfig.historyMode = globalConfig.modelConfig.historyMode;
+        modelConfigMeta.historyMode = globalConfig.modelConfigMeta?.historyMode;
+        modelConfig.preferredReasoningEffort =
+          globalConfig.modelConfig.preferredReasoningEffort;
+        modelConfig.preferredReasoningMode =
+          globalConfig.modelConfig.preferredReasoningMode;
+        modelConfig.preferredReasoningContext =
+          globalConfig.modelConfig.preferredReasoningContext;
+      } else if (
+        !modelConfig.historyMode &&
+        modelConfigMeta.historyMessageCount?.source !== "conversation_override"
+      ) {
+        modelConfig.historyMode = globalConfig.modelConfig.historyMode;
+        modelConfigMeta.historyMode = globalConfig.modelConfigMeta?.historyMode;
+      }
+      reconcileModelConfig(modelConfig, modelConfigMeta, publicConfig);
 
       return {
         ...session,

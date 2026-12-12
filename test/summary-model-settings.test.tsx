@@ -170,18 +170,110 @@ describe("Summary Model settings", () => {
         initialConfig={{ model: "gpt-6-luna", historyMessageCount: 0 }}
       />,
     );
+    expect(screen.queryByLabelText(Locale.Memory.Title)).toBeNull();
+    expect(
+      screen.queryByLabelText(Locale.Settings.CompressThreshold.Title),
+    ).toBeNull();
     expect(
       screen.getByLabelText(Locale.Settings.HistoryCount.Title),
     ).toBeInTheDocument();
     expect(
       screen.queryByLabelText(Locale.Settings.ContextBudget.Title),
     ).toBeNull();
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: Locale.Settings.ContextBudget.UseTokens,
-      }),
+    const mode = screen.getByLabelText(Locale.Settings.HistoryMode.Title);
+    expect(mode).toHaveValue("count");
+    fireEvent.change(mode, { target: { value: "tokens" } });
+    expect(markOverride).toHaveBeenCalledWith(["historyMode"]);
+    expect(
+      screen.getByLabelText(Locale.Settings.ContextBudget.Title),
+    ).toHaveValue(16384);
+    fireEvent.change(mode, { target: { value: "count" } });
+    expect(
+      screen.getByLabelText(Locale.Settings.HistoryCount.Title),
+    ).toHaveValue("0");
+    expect(
+      screen.queryByLabelText(Locale.Settings.ContextBudget.Title),
+    ).toBeNull();
+  });
+
+  test("invalid budgets stay visible with an error, then use the effective budget and summary threshold", () => {
+    const markOverride = jest.fn();
+    render(
+      <Harness
+        markOverride={markOverride}
+        clearOverride={jest.fn()}
+        initialConfig={{ model: "gpt-6-luna" }}
+      />,
     );
-    expect(markOverride).toHaveBeenCalledWith(["contextBudgetTokens"]);
+    const budget = screen.getByLabelText(Locale.Settings.ContextBudget.Title);
+    expect(
+      screen.getByText(
+        Locale.Settings.ContextBudget.SubTitle(16384, 12288, true),
+      ),
+    ).toBeInTheDocument();
+    for (const value of ["0", "", "1.2", "-5"]) {
+      fireEvent.change(budget, { target: { value } });
+      fireEvent.blur(budget);
+      expect(budget).toHaveAttribute("aria-invalid", "true");
+      expect(budget).toHaveAccessibleDescription(
+        Locale.Settings.ContextBudget.Invalid,
+      );
+    }
+    expect(markOverride).not.toHaveBeenCalled();
+    fireEvent.change(budget, { target: { value: "1000000" } });
+    fireEvent.blur(budget);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(
+      screen.getByText(
+        Locale.Settings.ContextBudget.SubTitle(858000, 643500, true),
+      ),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText(Locale.Memory.Title));
+    expect(
+      screen.getByText(
+        Locale.Settings.ContextBudget.SubTitle(858000, 643500, false),
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(Locale.Settings.CompressModel.TitlesOnly),
+    ).toBeInTheDocument();
+  });
+
+  test("locking the budget value still allows count mode, locking the count does not", () => {
+    useAccessStore.setState({ lockedFields: ["contextBudgetTokens"] });
+    const { unmount } = render(
+      <Harness
+        markOverride={jest.fn()}
+        clearOverride={jest.fn()}
+        initialConfig={{ model: "gpt-6-luna" }}
+      />,
+    );
+    const mode = screen.getByLabelText(Locale.Settings.HistoryMode.Title);
+    expect(
+      screen.getByLabelText(Locale.Settings.ContextBudget.Title).tagName,
+    ).toBe("OUTPUT");
+    fireEvent.change(mode, { target: { value: "count" } });
+    expect(
+      screen.getByLabelText(Locale.Settings.HistoryCount.Title),
+    ).toHaveValue("4");
+    unmount();
+    useAccessStore.setState({ lockedFields: ["historyMessageCount"] });
+    render(
+      <Harness
+        markOverride={jest.fn()}
+        clearOverride={jest.fn()}
+        initialConfig={{ model: "gpt-6-luna", historyMode: "tokens" }}
+      />,
+    );
+    expect(
+      screen.getByLabelText(Locale.Settings.HistoryMode.Title),
+    ).toHaveTextContent(Locale.Settings.HistoryMode.Count);
+    expect(
+      screen.getByLabelText(Locale.Settings.HistoryCount.Title).tagName,
+    ).toBe("OUTPUT");
+    expect(
+      screen.queryByLabelText(Locale.Settings.ContextBudget.Title),
+    ).toBeNull();
   });
 
   beforeEach(() => {
@@ -224,6 +316,7 @@ describe("Summary Model settings", () => {
     useAccessStore.setState({
       allowedModels: ["gpt-5.6-luna@OpenAI", "gpt-5.6-terra@OpenAI"],
       lockedFields: [],
+      serverConfigSnapshot: useAppConfig.getState().serverConfigSnapshot,
     });
   });
 

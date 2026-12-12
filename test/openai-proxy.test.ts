@@ -8,6 +8,9 @@ jest.mock("../app/config/server", () => ({
 
 import { createSignedAccessDeviceId } from "../app/api/abuse-control";
 import { buildAccessControlConfig } from "../app/utils/access-control";
+import { buildPublicAppConfig } from "../app/config/public";
+import { resolveSummaryRequestConfig } from "../app/utils/summary-request";
+import { ServiceProvider } from "../app/constant";
 
 if (typeof Request === "undefined") {
   (globalThis as any).Request = class {};
@@ -91,6 +94,10 @@ describe("OpenAI Responses proxy preprocessing", () => {
       openaiImagesUrl: undefined,
       customModels: "",
       openaiOrgId: undefined,
+      defaultModel: "gpt-6-luna",
+      webuiAllowedModels: undefined,
+      openaiReasoningEffort: "low",
+      openaiReasoningEffortDefaults: undefined,
       openaiReasoningMode: "pro",
       openaiReasoningContext: "current_turn",
       openaiInputImageDetail: "original",
@@ -211,6 +218,129 @@ describe("OpenAI Responses proxy preprocessing", () => {
       format: { type: "text" },
     });
     expect(outbound.max_output_tokens).toBe(30_000);
+  });
+
+  test.each([
+    {
+      defaultModel: "gpt-6-luna",
+      requested: undefined,
+      scalar: "high",
+      expected: "high",
+    },
+    {
+      defaultModel: "gpt-6.2-sol",
+      requested: "max",
+      scalar: "high",
+      expected: "high",
+    },
+    {
+      defaultModel: "gpt-5",
+      requested: "minimal",
+      scalar: "minimal",
+      expected: "low",
+    },
+  ])(
+    "aligns GPT-5.6 proxy and summary locks with the allowed default for $defaultModel",
+    async ({ defaultModel, requested, scalar, expected }) => {
+      const model = "gpt-5.6-terra";
+      Object.assign(mockServerConfig, {
+        defaultModel,
+        webuiLockedFields: "reasoningEffort",
+        // GPT-6.2 Sol is configured but not selectable. The public default is Luna.
+        webuiAllowedModels:
+          "gpt-6-luna@OpenAI,gpt-5@OpenAI,gpt-5.6-terra@OpenAI",
+        openaiReasoningEffortDefaults: {
+          models: {
+            "gpt-6-luna": "high",
+            "gpt-6.2-sol": "low",
+            "gpt-5": "minimal",
+            [model]: "none",
+          },
+        },
+      });
+      const publicConfig = buildPublicAppConfig();
+      expect(publicConfig.forced.reasoningEffort).toBe(scalar);
+      const config = {
+        model: "gpt-6-luna",
+        providerName: ServiceProvider.OpenAI,
+        compressModel: model,
+        compressProviderName: ServiceProvider.OpenAI,
+        max_output_tokens: 10_000,
+      };
+      const summary = resolveSummaryRequestConfig({
+        targetModelConfig: config,
+        fallbackModelConfig: config,
+        publicConfig,
+      });
+      expect(summary).toMatchObject({ model, reasoningEffort: expected });
+      await requestOpenai(
+        makeRequest({
+          model,
+          input: "Hello",
+          reasoning: { effort: requested, summary: "auto" },
+        }),
+      );
+      const outbound = JSON.parse(
+        (globalThis.fetch as jest.Mock).mock.calls[0][1].body,
+      );
+      expect(outbound.reasoning).toEqual({
+        effort: expected,
+        summary: "auto",
+        mode: "pro",
+        context: "current_turn",
+      });
+    },
+  );
+
+  test("GPT-6 keeps resolving locked effort for the request model", async () => {
+    Object.assign(mockServerConfig, {
+      webuiLockedFields: "reasoningEffort",
+      openaiReasoningEffortDefaults: {
+        models: { "gpt-6-luna": "high", "gpt-6.3-astra": "medium" },
+      },
+    });
+    await requestOpenai(
+      makeRequest({
+        model: "gpt-6.3-astra",
+        input: "Hello",
+        reasoning: { effort: "low" },
+      }),
+    );
+    const outbound = JSON.parse(
+      (globalThis.fetch as jest.Mock).mock.calls[0][1].body,
+    );
+    expect(outbound.reasoning.effort).toBe("medium");
+  });
+
+  test("uses the replacement default's native effort for public config and both proxy lock types", async () => {
+    Object.assign(mockServerConfig, {
+      defaultModel: "gpt-6-luna",
+      webuiAllowedModels: "gpt-6.3-astra@OpenAI,gpt-5.6-terra@OpenAI",
+      webuiLockedFields: "reasoningEffort",
+      openaiMaxOutputTokens: undefined,
+      openaiReasoningEffort: "low",
+      openaiReasoningEffortDefaults: undefined,
+    });
+    const config = buildPublicAppConfig();
+    expect(config.forced.reasoningEffort).toBe("medium");
+    expect(config.defaults).toMatchObject({
+      model: "gpt-6.3-astra",
+      reasoningEffort: "medium",
+      max_output_tokens: 20_000,
+    });
+    for (const [index, model] of ["gpt-6.3-astra", "gpt-5.6-terra"].entries()) {
+      await requestOpenai(
+        makeRequest({
+          model,
+          input: "Hello",
+          reasoning: { effort: "low" },
+        }),
+      );
+      const outbound = JSON.parse(
+        (globalThis.fetch as jest.Mock).mock.calls[index][1].body,
+      );
+      expect(outbound.reasoning.effort).toBe("medium");
+    }
   });
 
   test("rejects invalid JSON instead of forwarding an unprocessed body", async () => {

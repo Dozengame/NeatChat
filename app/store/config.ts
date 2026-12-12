@@ -29,6 +29,7 @@ export { DEFAULT_CUSTOM_INSTRUCTIONS } from "../utils/custom-instructions.cjs";
 import type { Voice } from "rt-client";
 import {
   getMaxOutputTokensForReasoningEffort,
+  restoreOpenAIReasoningContext,
   getOpenAIResponsesMaxOutputTokensLimit,
   OPENAI_RESPONSES_DEFAULT_MODEL,
   OPENAI_RESPONSES_DEFAULT_INPUT_IMAGE_DETAIL,
@@ -50,6 +51,15 @@ import {
   type OpenAIResponsesReasoningMode,
   type OpenAIResponsesTextVerbosity,
 } from "../utils/openai-responses";
+import {
+  MODEL_CONFIG_FIELDS,
+  getServerModelConfig,
+  reconcileModelConfig,
+} from "../utils/server-model-defaults";
+import {
+  createConfigFieldMeta,
+  isPublicConfigFieldLocked,
+} from "../utils/public-app-config";
 import type {
   ModelConfigMeta,
   PublicAppConfig,
@@ -92,6 +102,10 @@ export type ModelConfig = {
   frequency_penalty: number;
   sendMemory: boolean;
   historyMessageCount: number;
+  historyMode?: "tokens" | "count";
+  preferredReasoningEffort?: OpenAIChatReasoningEffort;
+  preferredReasoningContext?: OpenAIResponsesReasoningContext;
+  preferredReasoningMode?: OpenAIResponsesReasoningMode;
   contextBudgetTokens?: number;
   compressMessageLengthThreshold: number;
   compressModel: string;
@@ -346,16 +360,31 @@ export const useAppConfig = createPersistStore(
   { ...DEFAULT_CONFIG },
   (set, get) => ({
     reset() {
-      set((state) => ({
+      const snapshot = get().serverConfigSnapshot;
+      const modelConfig = { ...DEFAULT_CONFIG.modelConfig };
+      const modelConfigMeta: ModelConfigMeta = {};
+      if (snapshot) {
+        const server = getServerModelConfig(snapshot);
+        for (const field of MODEL_CONFIG_FIELDS) {
+          if (server[field] === undefined) continue;
+          const locked = isPublicConfigFieldLocked(snapshot, field);
+          Object.assign(modelConfig, { [field]: server[field] });
+          modelConfigMeta[field] = createConfigFieldMeta({
+            source: locked ? "admin_forced" : "server_default",
+            locked,
+            publicConfig: snapshot,
+          });
+        }
+        reconcileModelConfig(modelConfig, modelConfigMeta, snapshot);
+      }
+      set({
         ...DEFAULT_CONFIG,
-        modelConfig: {
-          ...DEFAULT_CONFIG.modelConfig,
-          contextBudgetTokens:
-            state.serverConfigSnapshot?.defaults.contextBudgetTokens ??
-            DEFAULT_CONTEXT_BUDGET_TOKENS,
-        },
-        serverConfigSnapshot: state.serverConfigSnapshot,
-      }));
+        customModels:
+          snapshot?.legacy.customModels ?? DEFAULT_CONFIG.customModels,
+        modelConfig,
+        modelConfigMeta,
+        serverConfigSnapshot: snapshot,
+      });
     },
 
     mergeModels(newModels: LLMModel[]) {
@@ -390,10 +419,12 @@ export const useAppConfig = createPersistStore(
     merge(persistedState, currentState) {
       const state = persistedState as ChatConfig | undefined;
       if (!state) return { ...currentState };
+      if (state.modelConfig) restoreOpenAIReasoningContext(state.modelConfig);
       const models = currentState.models.slice();
       state.models.forEach((pModel) => {
         const idx = models.findIndex(
-          (v) => v.name === pModel.name && v.provider === pModel.provider,
+          (v) =>
+            v.name === pModel.name && v.provider?.id === pModel.provider?.id,
         );
         if (idx !== -1) models[idx] = pModel;
         else models.push(pModel);

@@ -1,3 +1,10 @@
+import { restoreOpenAIReasoningContext } from "./openai-responses";
+import { recoverInterruptedStreams } from "../client/controller";
+import { stripRetiredBuiltinContext } from "../masks/migration";
+import {
+  resolveContextBoundary,
+  invalidateHistorySummary,
+} from "./context-boundary";
 import { ChatSession, useChatStore } from "../store/chat";
 import { applyPublicAppConfig, useAccessStore } from "../store/access";
 import { useAppConfig } from "../store/config";
@@ -5,7 +12,7 @@ import { useMaskStore } from "../store/mask";
 import { usePromptStore } from "../store/prompt";
 import { StoreKey } from "../constant";
 import { migrateCustomInstructionPreference } from "./custom-instruction-preference";
-import type { PublicAppConfig } from "./public-app-config";
+import type { PublicAppConfig, ModelConfigMeta } from "./public-app-config";
 import { DEFAULT_CONTEXT_BUDGET_TOKENS } from "./context-budget";
 
 function cloneSyncState<T>(value: T): T {
@@ -130,21 +137,53 @@ const MergeStates: StateMerger = {
       if (!localSession) {
         // if remote session is new, just merge it
         const detachedSession = cloneSyncState(remoteSession);
+        detachedSession.mask = stripRetiredBuiltinContext(detachedSession.mask);
         nextState.sessions.push(detachedSession);
         localSessions[detachedSession.id] = detachedSession;
       } else {
-        // if both have the same session id, merge the messages
+        const boundary = resolveContextBoundary(localSession, remoteSession);
+        const originalClear = localSession.clearContextIndex;
+        const oldPrefix = localSession.messages.slice(
+          0,
+          localSession.lastSummarizeIndex,
+        );
         const localMessageIds = new Set(localSession.messages.map((v) => v.id));
         remoteSession.messages.forEach((m) => {
           if (!localMessageIds.has(m.id)) {
+            localMessageIds.add(m.id);
             localSession.messages.push(cloneSyncState(m));
           }
         });
 
-        // sort local messages with date field in asc order
+        // Message dates have only second precision. At a tie, restored
+        // pre-clear messages must precede the still-visible exchange.
         localSession.messages.sort(
-          (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime(),
+          (a, b) =>
+            new Date(a.date).getTime() - new Date(b.date).getTime() ||
+            Number(boundary.clearedIds.has(b.id)) -
+              Number(boundary.clearedIds.has(a.id)),
         );
+        localSession.contextBoundaryVersion = boundary.version;
+        localSession.clearContextIndex = boundary.index;
+        if (boundary.clearedIds.size) {
+          localSession.messages.forEach((message, index) => {
+            if (boundary.clearedIds.delete(message.id))
+              localSession.clearContextIndex = index + 1;
+          });
+        }
+        localSession.deletedClearedMessageIds = boundary.clearedIds.size
+          ? Array.from(boundary.clearedIds)
+          : undefined;
+        if (
+          localSession.memoryPrompt &&
+          (localSession.clearContextIndex !== originalClear ||
+            oldPrefix.some(
+              (message, index) =>
+                message.id !== localSession.messages[index]?.id,
+            ))
+        ) {
+          invalidateHistorySummary(localSession);
+        }
       }
     });
 
@@ -206,7 +245,10 @@ function migrateSyncedPreferences(state: AppState[StoreKey.Config]) {
     contextBudgetTokens:
       defaults?.contextBudgetTokens ?? DEFAULT_CONTEXT_BUDGET_TOKENS,
   };
-  const modelConfigMeta = { ...config.modelConfigMeta };
+  const modelConfigMeta: ModelConfigMeta = {
+    ...config.modelConfigMeta,
+    historyMode: config.modelConfigMeta?.historyMode,
+  };
   for (const field of ["historyMessageCount", "contextBudgetTokens"] as const) {
     if (modelConfigMeta[field]) continue;
     const value = config.modelConfig[field];
@@ -223,6 +265,11 @@ function migrateSyncedPreferences(state: AppState[StoreKey.Config]) {
     modelConfigMeta,
     modelConfig: {
       ...config.modelConfig,
+      // Missing preferences in a newer backup must clear older local ones.
+      historyMode: config.modelConfig.historyMode,
+      preferredReasoningEffort: config.modelConfig.preferredReasoningEffort,
+      preferredReasoningContext: config.modelConfig.preferredReasoningContext,
+      preferredReasoningMode: config.modelConfig.preferredReasoningMode,
       contextBudgetTokens:
         config.modelConfig.contextBudgetTokens ??
         previousDefaults.contextBudgetTokens,
@@ -261,22 +308,35 @@ export function setLocalAppState(appState: AppState) {
   // Sync/import already prefer local messages with the same ID. Keep their
   // live identities for in-flight callbacks, while leaving the backup detached.
   const restoreSession = (snapshot: ChatSession) => {
+    restoreOpenAIReasoningContext(snapshot.mask.modelConfig);
     const current = liveSessions.get(snapshot.id);
-    if (!current) return snapshot;
+    if (!current) {
+      recoverInterruptedStreams(snapshot);
+      return snapshot;
+    }
     const messages = new Map(
       current.messages.map((message) => [message.id, message]),
     );
     Object.assign(current, {
       ...snapshot,
+      // JSON drops undefined fields, including the index on an explicit restore.
+      clearContextIndex: snapshot.clearContextIndex,
+      deletedClearedMessageIds: snapshot.deletedClearedMessageIds,
+      memorySourceHash: snapshot.memorySourceHash,
       messages: snapshot.messages.map(
         (message) => messages.get(message.id) ?? message,
       ),
     });
+    recoverInterruptedStreams(current);
     return current;
   };
   const chat = cloneSyncState(appState[StoreKey.Chat]);
+  const config = appState[StoreKey.Config];
+  const modelConfig = { ...config.modelConfig };
+  restoreOpenAIReasoningContext(modelConfig);
   const restoredState = {
     ...appState,
+    [StoreKey.Config]: { ...config, modelConfig },
     [StoreKey.Chat]: {
       ...chat,
       sessions: chat.sessions.map(restoreSession),

@@ -236,7 +236,7 @@ describe.each(models)("%s", (model) => {
 });
 
 describe.each(["gpt-6-luna", "gpt-6.1-sol"])(
-  "%s scoped all-turns history",
+  "%s scoped history without a token budget",
   (model) => {
     test.each([false, true])(
       "signs the first request without a soft budget and severs edited history with store=%s",
@@ -246,7 +246,10 @@ describe.each(["gpt-6-luna", "gpt-6.1-sol"])(
             ...DEFAULT_CONFIG.modelConfig,
             model,
             providerName: ServiceProvider.OpenAI,
-            reasoningContext: "all_turns" as const,
+            reasoningContext:
+              model === "gpt-6.1-sol"
+                ? ("all_turns" as const)
+                : ("auto" as const),
             reasoningEffort: "low" as const,
           },
           contextBudget: undefined,
@@ -334,7 +337,7 @@ test("adapts inherited context on a model switch and a deployment lock", () => {
   );
   expect(
     getOpenAIResponsesDeploymentContext("gpt-6.1-terra", "all_turns"),
-  ).toBe("all_turns");
+  ).toBe("auto");
   const policy = {
     lockedFields: ["reasoningContext"],
     reasoningMode: "standard",
@@ -363,7 +366,7 @@ test("adapts inherited context on a model switch and a deployment lock", () => {
       policy,
     ),
   ).toThrow("context");
-  expect(() =>
+  expect(
     enforceLockedOpenAIResponsesPolicy(
       {
         model: "gpt-6.1-terra",
@@ -371,8 +374,8 @@ test("adapts inherited context on a model switch and a deployment lock", () => {
         reasoning: { context: "auto" },
       },
       policy,
-    ),
-  ).toThrow("context");
+    ).reasoning,
+  ).not.toHaveProperty("context");
 });
 
 test("collects typed SSE output in index order when terminal output is omitted", () => {
@@ -927,4 +930,84 @@ test("preserves pre-calibration receipts and never discounts missing or modified
   expect(JSON.stringify(edited.payload.input)).not.toContain(
     "encrypted_content",
   );
+});
+
+test("a locked stored chain meters exactly the effort update sent by the proxy", () => {
+  const model = "gpt-6.3-astra";
+  const options = { store: true, effortLocked: true };
+  const initial = build(first, model, "high", options);
+  const previous = answer(initial, model, true);
+  const next = build([...first, previous, second], model, "high", options);
+  const policy = {
+    lockedFields: ["reasoningEffort"],
+    reasoningEffortDefaults: { models: { [model]: "high" } },
+    reasoningMode: "standard",
+    reasoningContext: "auto",
+    inputImageDetail: "high",
+    promptCacheMode: "implicit",
+    textVerbosity: "medium",
+  } as const;
+  expect(next.payload.input[0]).toEqual({
+    type: "configuration_update",
+    reasoning: { effort: "high" },
+  });
+  expect(
+    enforceLockedOpenAIResponsesPolicy({ ...next.payload }, policy).input,
+  ).toEqual(next.payload.input);
+  const input = [
+    { type: "function_call_output", call_id: "foo", output: "bar" },
+  ];
+  expect(
+    enforceLockedOpenAIResponsesPolicy({ ...next.payload, input }, policy)
+      .input,
+  ).toEqual(input);
+  const modified = {
+    ...previous,
+    openaiContinuation: { ...previous.openaiContinuation!, contextTokens: 1 },
+  };
+  expect(
+    build([...first, modified, second], model, "high", options).payload
+      .previous_response_id,
+  ).toBeUndefined();
+});
+
+test.each([true, false])(
+  "6.3 safely changes effort when configuration updates are unavailable, store=%s",
+  (store) => {
+    const model = "gpt-6.3-astra";
+    const options = {
+      store,
+      disabledFeatures: { [model]: ["configuration_update" as const] },
+    };
+    const initial = build(first, model, "low", options);
+    const previous = answer(initial, model, store);
+    const next = build([...first, previous, second], model, "high", options);
+    expect(next.payload.reasoning).toEqual({ effort: "high" });
+    expect(next.payload.previous_response_id).toBeUndefined();
+    expect(JSON.stringify(next.payload.input)).not.toMatch(
+      /configuration_update|encrypted_content/,
+    );
+  },
+);
+
+test("explicit caching reserves a boundary for a reusable long developer prefix", () => {
+  const model = "gpt-6.3-astra";
+  const next = build(
+    [{ ...first[0], content: "a".repeat(4500) }, first[2], second],
+    model,
+    "low",
+    {
+      modelConfig: {
+        ...DEFAULT_CONFIG.modelConfig,
+        model,
+        promptCacheMode: "explicit",
+      },
+    },
+  );
+  const content = JSON.stringify(next.payload.input);
+  expect(content.match(/prompt_cache_breakpoint/g)).toHaveLength(2);
+  expect(next.payload.input[0]).toMatchObject({
+    role: "developer",
+    content: [{ prompt_cache_breakpoint: { mode: "explicit" } }],
+  });
 });

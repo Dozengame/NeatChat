@@ -498,7 +498,7 @@ async function initializeSingleClientLocked(
       tools: null,
       errorMsg: error instanceof Error ? error.message : String(error),
     });
-    logger.error(`Failed to initialize client [${clientId}]: ${error}`);
+    logger.error(`Failed to initialize client [${clientId}]`);
     throw error;
   }
 }
@@ -542,18 +542,17 @@ function detachRetiredClientsBestEffort() {
 }
 
 // 初始化系统
-export async function initializeMcpSystem() {
-  const authResult = await auth();
-  if (!authResult.authorized) {
-    throw new Error("Unauthorized MCP action");
-  }
+export async function initializeMcpSystem(): Promise<void> {
+  // This Server Action is available to chat users. Only the management
+  // endpoints may return raw configuration or per-client diagnostics.
+  await auth();
   const pendingInitializeMcpSystemPromise = getInitializeMcpSystemPromise();
   if (pendingInitializeMcpSystemPromise) {
     logger.info("MCP system initialization already in progress, reusing...");
     return pendingInitializeMcpSystemPromise;
   }
 
-  const initializeMcpSystemPromise = (async () => {
+  const initializeMcpSystemPromise = (async (): Promise<void> => {
     logger.info("MCP Actions starting...");
     try {
       detachRetiredClientsBestEffort();
@@ -564,17 +563,14 @@ export async function initializeMcpSystem() {
           initializeSingleClient(clientId),
         ),
       );
-      const failedInitialization = initializationResults.find(
+      const failure = initializationResults.find(
         (result): result is PromiseRejectedResult =>
           result.status === "rejected",
       );
-      if (failedInitialization) {
-        throw failedInitialization.reason;
-      }
-      return config;
-    } catch (error) {
-      logger.error(`Failed to initialize MCP system: ${error}`);
-      throw error;
+      if (failure) throw failure.reason;
+    } catch {
+      logger.error("Failed to initialize MCP system");
+      throw new Error("MCP initialization failed");
     } finally {
       setInitializeMcpSystemPromise(null);
     }
@@ -732,7 +728,7 @@ export async function resumeMcpServer(clientId: string): Promise<void> {
           tools: null,
           errorMsg: error instanceof Error ? error.message : String(error),
         });
-        logger.error(`Failed to initialize client [${clientId}]: ${error}`);
+        logger.error(`Failed to initialize client [${clientId}]`);
         throw error;
       }
     });

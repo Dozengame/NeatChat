@@ -146,10 +146,27 @@ describe("MCP initialization", () => {
   test("reuses the same in-flight initialization", async () => {
     const { initializeMcpSystem } = await import("../app/mcp/actions");
 
-    await Promise.all([initializeMcpSystem(), initializeMcpSystem()]);
+    await expect(
+      Promise.all([initializeMcpSystem(), initializeMcpSystem()]),
+    ).resolves.toEqual([undefined, undefined]);
 
     expect(createClient).toHaveBeenCalledTimes(1);
     expect(listTools).toHaveBeenCalledTimes(1);
+  });
+
+  test("does not expose initialization error details to chat users and allows retry", async () => {
+    (createClient as jest.Mock).mockRejectedValueOnce(
+      new Error("upstream configuration detail"),
+    );
+    const { initializeMcpSystem } = await import("../app/mcp/actions");
+    await expect(initializeMcpSystem()).rejects.toThrow(
+      /^MCP initialization failed$/,
+    );
+    expect(clientsMap.get("demo")?.errorMsg).toBe(
+      "upstream configuration detail",
+    );
+    await expect(initializeMcpSystem()).resolves.toBeUndefined();
+    expect(createClient).toHaveBeenCalledTimes(2);
   });
 
   test("retries transient client initialization failures before marking the client failed", async () => {
@@ -268,11 +285,7 @@ describe("MCP initialization", () => {
     );
     const { initializeMcpSystem } = await import("../app/mcp/actions");
 
-    await expect(initializeMcpSystem()).resolves.toEqual({
-      mcpServers: {
-        demo: JSON.parse(activeDemoConfig).mcpServers.demo,
-      },
-    });
+    await expect(initializeMcpSystem()).resolves.toBeUndefined();
 
     expect(removeClient).toHaveBeenCalledWith({ id: "stale-jimeng" });
     expect(clientsMap.has("jimeng-mcp")).toBe(false);
@@ -857,6 +870,14 @@ describe("MCP initialization", () => {
       `${codeHash}.${hashWithSecret(codeHash, "mcp-auth-test-secret")}`;
 
     mockCookieValue = cookieFor(normalHash);
+    // Chat users must not receive raw headers, environment or URLs, even
+    // when joining another caller's initialization of an existing client.
+    await expect(
+      Promise.all([
+        actions.initializeMcpSystem(),
+        actions.initializeMcpSystem(),
+      ]),
+    ).resolves.toEqual([undefined, undefined]);
     await expect(actions.getAllTools()).resolves.toHaveLength(1);
     await expect(
       actions.executeMcpAction("demo", {
@@ -891,6 +912,7 @@ describe("MCP initialization", () => {
     );
 
     mockCookieValue = cookieFor(adminHash);
+    await expect(actions.initializeMcpSystem()).resolves.toBeUndefined();
     await expect(actions.activateMcpClient("demo")).resolves.toBeUndefined();
     await expect(actions.getMcpConfigFromFile()).resolves.toMatchObject({
       mcpServers: { demo: { command: "/usr/bin/demo" } },
@@ -901,6 +923,7 @@ describe("MCP initialization", () => {
     await expect(actions.deactivateMcpClient("demo")).resolves.toBeUndefined();
 
     mockCookieValue = `${normalHash}.forged-signature`;
+    await expect(actions.initializeMcpSystem()).rejects.toThrow("Unauthorized");
     await expect(actions.getAllTools()).rejects.toThrow("Unauthorized");
     mockCookieValue = cookieFor("removed-profile-hash");
     await expect(actions.getAllTools()).rejects.toThrow("Unauthorized");

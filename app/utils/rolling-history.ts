@@ -1,12 +1,13 @@
 import SparkMD5 from "spark-md5";
 import type { ChatMessage } from "../store/chat-types";
-import { canReuseOpenAIResponsesHistory } from "./openai-responses";
-import { estimateOpenAIContextTokens } from "./context-budget";
+import {
+  estimateOpenAIContextTokens,
+  getSummaryTriggerTokens,
+} from "./context-budget";
 
 type Turn = {
   end: number;
   messages: ChatMessage[];
-  tokens: number;
   pinned: boolean;
   complete: boolean;
 };
@@ -45,50 +46,17 @@ export function includeInHistory(
   );
 }
 
-export function estimateHistoryMessage(
-  message: ChatMessage,
-  model?: string,
-  imageDetail?: string,
-) {
-  const parts =
-    typeof message.content === "string"
-      ? [{ type: "text" as const, text: message.content }]
-      : message.content;
-  const content = parts.map((part) =>
-    part.type === "image_url"
-      ? {
-          type: "input_image",
-          image_url: part.image_url?.url,
-          detail: imageDetail,
-        }
-      : {
-          type: message.role === "assistant" ? "output_text" : "input_text",
-          text: part.text,
-        },
-  );
-  const visible = estimateOpenAIContextTokens({ role: message.role, content });
-  const trace = message.openaiResponsesOutput;
-  if (!trace?.length) return visible;
-  if (model && !canReuseOpenAIResponsesHistory(message.model, model)) {
-    // A model switch only sends a visible result for completed tools.
-    const results = trace.filter(
-      (item) =>
-        item &&
-        typeof item === "object" &&
-        "type" in item &&
-        item.type === "function_call_output",
-    );
-    return (
-      visible + (results.length ? estimateOpenAIContextTokens(results) : 0)
-    );
-  }
-  return Math.max(
-    visible,
-    estimateOpenAIContextTokens(
-      trace,
-      message.openaiContinuation?.reasoningTokenCounts,
-    ),
-  );
+// Only for the fresh, text-only summary task. Chat uses its actual Responses payload.
+export function estimateHistoryMessage({ role, content }: ChatMessage) {
+  return estimateOpenAIContextTokens({
+    role,
+    content: [
+      {
+        type: role === "assistant" ? "output_text" : "input_text",
+        text: content,
+      },
+    ],
+  });
 }
 
 // Keep original positions even when failed exchanges are omitted from the request.
@@ -96,60 +64,74 @@ export function estimateHistoryMessage(
 export function getHistoryTurns(
   messages: ChatMessage[],
   start: number,
-  model?: string,
-  imageDetail?: string,
+  continuingMcp = false,
 ): Turn[] {
   const turns: Turn[] = [];
   for (let i = start; i < messages.length; i++) {
     const message = messages[i];
     let turn = turns.at(-1);
-    if (!turn || message.role === "user") {
+    // MCP returns a user-role wire message, but the originating question,
+    // calls and results must always travel as one exchange.
+    if (!turn || (message.role === "user" && !message.isMcpResponse)) {
       turn = {
         end: i,
         messages: [],
-        tokens: 0,
         pinned: false,
-        complete: false,
+        complete: true,
       };
       turns.push(turn);
     }
     turn.end = i + 1;
     turn.messages.push(message);
-    turn.pinned ||=
-      !!message.openaiResponsesRecoveryPending &&
-      (!model || canReuseOpenAIResponsesHistory(message.model, model));
-    turn.complete = message.role === "assistant" && !message.streaming;
+    // A deleted reply leaves a settled fragment. Only a live request or a
+    // pending tool outcome must prevent the cursor from crossing this turn.
+    turn.pinned ||= !!message.openaiResponsesRecoveryPending;
+    if (message.streaming) turn.complete = false;
   }
+  // The first tool result is still pending and is not in messages yet.
+  const latest = turns.at(-1);
+  if (continuingMcp && latest) latest.pinned = true;
   for (const turn of turns) {
     // Recovery needs both sides of a failed tool turn, including its user input.
     if (!turn.pinned) turn.messages = turn.messages.filter(includeInHistory);
-    turn.tokens = turn.messages.reduce(
-      (n, m) => n + estimateHistoryMessage(m, model, imageDetail),
-      0,
-    );
   }
   return turns;
 }
 
-export function planRollingHistory(
+// Dropping a prefix can invalidate a stored continuation or a native trace.
+// Measure each candidate through the same builder as the eventual request.
+export function selectBudgetedTurns(
   turns: Turn[],
-  fixedTokens: number,
   budget: number,
+  measure: (history: ChatMessage[]) => number,
+  summarize: boolean,
 ) {
-  const total = fixedTokens + turns.reduce((n, turn) => n + turn.tokens, 0);
-  let remaining = total;
-  let end: number | undefined;
-  if (total >= budget * 0.75) {
-    // Keep the latest completed exchange verbatim whenever a new request can fit.
-    const limit = total > budget ? turns.length : turns.length - 1;
-    for (let i = 0; i < limit && remaining > budget / 2; i++) {
-      const turn = turns[i];
-      if (turn.pinned || !turn.complete) break;
-      remaining -= turn.tokens;
-      end = turn.end;
-    }
+  const remaining = (start: number) =>
+    turns.flatMap((turn, index) =>
+      index >= start || turn.pinned ? turn.messages : [],
+    );
+  const messages = remaining(0);
+  const total = measure(messages);
+  const threshold = summarize ? getSummaryTriggerTokens(budget) : budget + 1;
+  let high = total > budget ? turns.length : turns.length - 1;
+  if (summarize) {
+    const barrier = turns.findIndex((t) => t.pinned || !t.complete);
+    if (barrier >= 0) high = Math.min(barrier, high);
   }
-  return { total, end };
+  if (total < threshold || high <= 0)
+    return { total, messages, end: undefined };
+  const target = summarize ? budget / 2 : budget;
+  let low = 1;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (measure(remaining(mid)) <= target) high = mid;
+    else low = mid + 1;
+  }
+  return {
+    total,
+    messages: summarize ? messages : remaining(low),
+    end: summarize ? turns[low - 1].end : undefined,
+  };
 }
 
 // The signature covers the exact visible source and native tool results.  It is
@@ -171,6 +153,7 @@ export function summarySourceHash(
         !!msg.streaming,
         !!msg.openaiResponsesRecoveryPending,
         msg.openaiResponsesOutput,
+        ...(msg.isMcpResponse ? [true] : []),
       ]),
     );
   }

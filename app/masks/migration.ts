@@ -57,25 +57,26 @@ function isUnmodifiedLegacyBuiltinContext(
   );
 }
 
+// Imported chat snapshots have no store version. Filter by the exact
+// fingerprint without replacing independently selected model settings.
+export function stripRetiredBuiltinContext(mask: Mask): Mask {
+  if (!mask.builtin || !mask.context?.length) return mask;
+  const context = mask.context.filter(
+    (message) => !isUnmodifiedLegacyBuiltinContext(message),
+  );
+  return context.length === mask.context.length ? mask : { ...mask, context };
+}
+
 export function migrateLegacyBuiltinMask(
   mask: Mask,
   modelConfig: ModelConfig,
   modelConfigMeta: ModelConfigMeta | undefined,
 ): Mask {
   if (mask.builtin !== true) return mask;
-  const context = mask.context.filter(
-    (message) => !isUnmodifiedLegacyBuiltinContext(message),
-  );
-  if (mask.syncGlobalConfig === false) {
-    return {
-      ...mask,
-      context,
-      syncGlobalConfig: false,
-    };
-  }
+  const migrated = stripRetiredBuiltinContext(mask);
+  if (mask.syncGlobalConfig === false) return migrated;
   return {
-    ...mask,
-    context,
+    ...migrated,
     modelConfig: { ...modelConfig },
     modelConfigMeta: { ...(modelConfigMeta ?? {}) },
     syncGlobalConfig: true,

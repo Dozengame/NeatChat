@@ -1,3 +1,5 @@
+import type { ChatMessage } from "../store/chat-types";
+
 // To store message streaming controller
 export const ChatControllerPool = {
   controllers: {} as Record<string, AbortController>,
@@ -22,8 +24,15 @@ export const ChatControllerPool = {
     Object.values(this.controllers).forEach((v) => v.abort());
   },
 
+  isActive(sessionId: string, messageId: string) {
+    const controller = this.controllers[this.key(sessionId, messageId)];
+    return controller?.signal.aborted === false;
+  },
+
   hasPending() {
-    return Object.values(this.controllers).length > 0;
+    return Object.values(this.controllers).some(
+      (controller) => !controller.signal.aborted,
+    );
   },
 
   remove(sessionId: string, messageId: string) {
@@ -35,3 +44,27 @@ export const ChatControllerPool = {
     return `${sessionId},${messageIndex}`;
   },
 };
+
+// A local controller owns its message until the terminal callback removes it.
+// In particular, an aborted request may still be settling its tool metadata.
+export function recoverInterruptedStreams(session: {
+  id: string;
+  messages: ChatMessage[];
+}) {
+  let changed = false;
+  for (let index = 0; index < session.messages.length; index++) {
+    const message = session.messages[index];
+    if (!message.streaming) continue;
+    const key = ChatControllerPool.key(session.id, message.id);
+    if (ChatControllerPool.controllers[key]) continue;
+
+    message.streaming = false;
+    message.isError = true;
+    if (message.role === "assistant") {
+      const user = session.messages[index - 1];
+      if (user?.role === "user") user.isError = true;
+    }
+    changed = true;
+  }
+  return changed;
+}
