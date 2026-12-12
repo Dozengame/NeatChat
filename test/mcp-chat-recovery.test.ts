@@ -45,6 +45,7 @@ jest.mock("../app/components/ui-lib-actions", () => ({
   showModal: (options: unknown) => showModal(options),
 }));
 
+import { buildPublicAppConfig } from "../app/config/public";
 import { DEFAULT_CONFIG, useAppConfig } from "../app/store/config";
 import { createMessage, useChatStore } from "../app/store/chat";
 import type { ChatOptions } from "../app/client/types";
@@ -110,6 +111,42 @@ describe("MCP chat recovery", () => {
       currentSessionIndex: -1,
       lastInput: "",
     } as any);
+  });
+
+  test("skips all tool requests when the server disables MCP, even after a change", async () => {
+    provideDemoTools();
+    const store = useChatStore.getState();
+    await store.resetMcpCache();
+    const snapshot = buildPublicAppConfig();
+    snapshot.serverFlags.enableMcp = false;
+    useAppConfig.setState({ serverConfigSnapshot: snapshot });
+    jest.clearAllMocks();
+
+    await store.onUserInput("first");
+    await store.getMessagesWithMemory({ backgroundSummary: true });
+    await store.onUserInput("second");
+    expect(chat).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(chat.mock.calls)).not.toContain("lookup");
+    expect(isMcpEnabled).not.toHaveBeenCalled();
+    expect(initializeMcpSystem).not.toHaveBeenCalled();
+    expect(getAllTools).not.toHaveBeenCalled();
+    expect(getMcpChatServerStates).not.toHaveBeenCalled();
+
+    useAppConfig.setState({ serverConfigSnapshot: undefined });
+    await expect(store.initMcp()).resolves.toBe(true);
+    expect(initializeMcpSystem).toHaveBeenCalledTimes(1);
+  });
+
+  test("rechecks a denied session on the next send, not during summary planning", async () => {
+    isMcpEnabled.mockResolvedValueOnce(false);
+    const store = useChatStore.getState();
+    await expect(store.resetMcpCache()).resolves.toBe(false);
+    await store.getMessagesWithMemory({ backgroundSummary: true });
+    expect(isMcpEnabled).toHaveBeenCalledTimes(1);
+    expect(initializeMcpSystem).not.toHaveBeenCalled();
+    await store.onUserInput("after login");
+    expect(isMcpEnabled).toHaveBeenCalledTimes(2);
+    expect(initializeMcpSystem).toHaveBeenCalledTimes(1);
   });
 
   test("keeps chat usable and retries initialization after the cooldown", async () => {
@@ -352,6 +389,7 @@ describe("MCP chat recovery", () => {
     "pause",
     "revoke-default",
     "reset-grants",
+    "access-revoked",
     "status-error",
   ])("keeps completed tool output on this device after %s", async (change) => {
     provideDemoTools();
@@ -385,6 +423,10 @@ describe("MCP chat recovery", () => {
       });
     if (change === "reset-grants")
       await useChatStore.getState().resetMcpCache();
+    if (change === "access-revoked") {
+      isMcpEnabled.mockResolvedValue(false);
+      getMcpChatServerStates.mockClear();
+    }
     if (change === "status-error")
       getMcpChatServerStates.mockRejectedValueOnce(
         new Error("upstream unavailable"),
@@ -400,6 +442,8 @@ describe("MCP chat recovery", () => {
     resolveTool({ text: "<b>private output</b>" });
     await afterTool();
     expect(chat).toHaveBeenCalledTimes(1);
+    if (change === "access-revoked")
+      expect(getMcpChatServerStates).not.toHaveBeenCalled();
     expect(JSON.stringify(session.messages)).toBe(original);
     expect(showConfirm).toHaveBeenCalledWith(
       Locale.Mcp.Chat.ResultNotForwarded,

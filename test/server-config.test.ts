@@ -1129,12 +1129,15 @@ describe("OpenAI Responses config", () => {
   test("enables MCP only when explicitly configured", () => {
     delete process.env.ENABLE_MCP;
     expect(getServerSideConfig().enableMcp).toBe(false);
+    expect(buildPublicAppConfig().serverFlags.enableMcp).toBe(false);
 
     process.env.ENABLE_MCP = "true";
     expect(getServerSideConfig().enableMcp).toBe(true);
+    expect(buildPublicAppConfig().serverFlags.enableMcp).toBe(true);
 
     process.env.ENABLE_MCP = "false";
     expect(getServerSideConfig().enableMcp).toBe(false);
+    expect(buildPublicAppConfig().serverFlags.enableMcp).toBe(false);
   });
 
   test("keeps ENABLE_BALANCE_QUERY compatibility", () => {

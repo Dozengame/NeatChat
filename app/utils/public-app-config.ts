@@ -89,6 +89,7 @@ export type PublicAppConfig = {
   configuredReasoningContext?: OpenAIResponsesReasoningContext;
   lockedFields: string[];
   serverFlags: {
+    enableMcp?: boolean;
     needCode: boolean;
     hideUserApiKey: boolean;
     hideBalanceQuery: boolean;

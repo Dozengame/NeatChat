@@ -616,17 +616,16 @@ function canContinueMcp(session: ChatSession | undefined, turn: ChatTurn) {
   );
 }
 
-let mcpCache: {
-  enabled: boolean | null;
-  initialized: boolean;
-  retryAfter: number;
-  grants: Map<string, McpGrant>;
-} = {
-  enabled: null,
-  initialized: false,
-  retryAfter: 0,
-  grants: new Map(),
-};
+function createMcpCache() {
+  return {
+    enabled: false,
+    initialized: false,
+    retryAfter: 0,
+    grants: new Map<string, McpGrant>(),
+  };
+}
+
+let mcpCache = createMcpCache();
 
 // 修改getMcpSystemPrompt函数，只包含活跃状态的工具
 async function getMcpSystemPrompt(
@@ -687,31 +686,39 @@ async function getMcpSystemPrompt(
   return grant;
 }
 
-async function checkMcpEnabledAndPreloadPrompt(): Promise<boolean> {
-  if (mcpCache.enabled === null) {
+async function checkMcpEnabledAndPreloadPrompt(background = false) {
+  const flags = useAppConfig.getState().serverConfigSnapshot?.serverFlags;
+  const cache = mcpCache;
+  // The public flag can rule MCP out, but only the server can grant access.
+  if (flags?.enableMcp === false) {
+    if (cache.enabled) mcpCache = createMcpCache();
+    return false;
+  }
+  if (background) return cache.enabled;
+
+  if (!cache.enabled) {
+    if (Date.now() < cache.retryAfter) return false;
     try {
-      mcpCache.enabled = await isMcpEnabled();
+      cache.enabled = await isMcpEnabled();
     } catch {
+      cache.retryAfter = Date.now() + MCP_REINITIALIZATION_COOLDOWN_MS;
       console.error("[MCP] failed to check availability");
       return false;
     }
+    if (!cache.enabled || cache !== mcpCache) return false;
   }
 
-  if (!mcpCache.enabled) {
-    return false;
-  }
-
-  if (!mcpCache.initialized && Date.now() >= mcpCache.retryAfter) {
+  if (!cache.initialized && Date.now() >= cache.retryAfter) {
     try {
       await initializeMcpSystem();
-      mcpCache.initialized = true;
-      mcpCache.retryAfter = 0;
+      cache.initialized = true;
+      cache.retryAfter = 0;
     } catch {
-      mcpCache.initialized = false;
-      mcpCache.retryAfter = Date.now() + MCP_REINITIALIZATION_COOLDOWN_MS;
+      cache.retryAfter = Date.now() + MCP_REINITIALIZATION_COOLDOWN_MS;
       console.error("[MCP] failed to initialize chat tools");
     }
 
+    if (cache !== mcpCache) return false;
     try {
       // A failed server must not hide tools from other clients that initialized.
       await getMcpSystemPrompt(true);
@@ -720,17 +727,12 @@ async function checkMcpEnabledAndPreloadPrompt(): Promise<boolean> {
     }
   }
 
-  return true;
+  return cache === mcpCache;
 }
 
 // 添加一个函数来重置MCP缓存（当配置变更时使用）
 function resetMcpCache() {
-  mcpCache = {
-    enabled: null,
-    initialized: false,
-    retryAfter: 0,
-    grants: new Map(),
-  };
+  mcpCache = createMcpCache();
   // 立即开始预加载新的系统提示
   return checkMcpEnabledAndPreloadPrompt().catch(() => {
     console.error("[MCP] failed to reset the chat tool cache");
@@ -2197,7 +2199,9 @@ export const useChatStore = createPersistStore(
         signal?: AbortSignal;
       }) {
         // 每次发送都允许已失败的 MCP 在冷却后恢复，同时保持聊天可用。
-        await checkMcpEnabledAndPreloadPrompt();
+        const mcpAvailable = await checkMcpEnabledAndPreloadPrompt(
+          options?.backgroundSummary,
+        );
 
         const session = options?.session ?? get().currentSession();
         const modelConfig = session.mask.modelConfig;
@@ -2225,13 +2229,15 @@ export const useChatStore = createPersistStore(
             session.mask.modelConfig.model.startsWith("chatgpt-"));
 
         let mcpSystemPrompt = "";
-        if (mcpCache.enabled && !options?.recovering) {
+        if (mcpAvailable && !options?.recovering) {
           try {
             const grant =
               options?.grant ??
               (await getMcpSystemPrompt(false, options?.mcpClientIds));
-            mcpSystemPrompt = grant.prompt;
-            options?.onMcpGrant?.(grant);
+            if (mcpCache.grants.get(grant.key) === grant) {
+              mcpSystemPrompt = grant.prompt;
+              options?.onMcpGrant?.(grant);
+            }
           } catch {
             console.error("[MCP] failed to resolve chat tools");
           }
@@ -2798,16 +2804,16 @@ export const useChatStore = createPersistStore(
                   );
                   let authorized = false;
                   try {
-                    const [enabled, states] = await Promise.all([
-                      isMcpEnabled(),
-                      getMcpChatServerStates(),
-                    ]);
-                    const server = states[mcpRequest.clientId];
-                    authorized =
-                      enabled &&
-                      server?.status === "active" &&
-                      (turn.mcpClientIds !== undefined ||
-                        server.chatDefaultEnabled !== false);
+                    if (await isMcpEnabled()) {
+                      const states = await getMcpChatServerStates();
+                      const server = states[mcpRequest.clientId];
+                      authorized =
+                        server?.status === "active" &&
+                        (turn.mcpClientIds !== undefined ||
+                          server.chatDefaultEnabled !== false);
+                    } else {
+                      mcpCache = createMcpCache();
+                    }
                   } catch {
                     console.error("[MCP] failed to verify tool access");
                   }
