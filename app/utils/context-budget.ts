@@ -13,6 +13,10 @@ export const DEFAULT_CONTEXT_BUDGET_TOKENS = 16_384;
 export const OPENAI_CONTEXT_WINDOW_TOKENS = 1_050_000;
 export const OPENAI_INPUT_SAFETY_MARGIN_TOKENS = 64_000;
 
+export function getSummaryTriggerTokens(budget: number) {
+  return Math.ceil(budget * 0.75);
+}
+
 export function parseContextBudgetTokens(raw?: string) {
   const value = raw?.trim();
   if (!value) return DEFAULT_CONTEXT_BUDGET_TOKENS;
@@ -29,6 +33,7 @@ type HistoryConfig = {
   model?: string;
   providerName?: string;
   historyMessageCount?: number;
+  historyMode?: "tokens" | "count";
   contextBudgetTokens?: number;
   reasoningContext?: string;
 };
@@ -50,12 +55,11 @@ function explicitlySet(meta: ModelConfigMeta | undefined, field: string) {
   );
 }
 
-export function resolveOpenAIContextBudget(
+export function historyModePreference(
   config: HistoryConfig,
   meta?: ModelConfigMeta,
-  deploymentBudget?: number,
 ) {
-  if (deploymentBudget === 0 || !supportsOpenAIContextBudget(config)) return 0;
+  if (config.historyMode) return config.historyMode;
   // Older backups predate field provenance. A non-default count (including
   // zero) represents an existing choice until the user opts into a budget.
   const explicitCount =
@@ -63,7 +67,27 @@ export function resolveOpenAIContextBudget(
     (!meta?.historyMessageCount &&
       config.historyMessageCount !== undefined &&
       config.historyMessageCount !== 4);
-  if (explicitCount && !explicitlySet(meta, "contextBudgetTokens")) return 0;
+  const previousBudgetChoice =
+    meta?.contextBudgetTokens?.source === "conversation_override" ||
+    (meta?.contextBudgetTokens?.source === "user_override" &&
+      meta?.historyMessageCount?.source !== "conversation_override");
+  if (previousBudgetChoice) return "tokens";
+  if (explicitCount) return "count";
+}
+
+export function resolveOpenAIContextBudget(
+  config: HistoryConfig,
+  meta?: ModelConfigMeta,
+  deploymentBudget?: number,
+) {
+  if (deploymentBudget === 0 || !supportsOpenAIContextBudget(config)) return 0;
+  if (
+    meta?.historyMessageCount?.locked ||
+    historyModePreference(config, meta) === "count"
+  )
+    return 0;
+  if (meta?.contextBudgetTokens?.locked && deploymentBudget !== undefined)
+    return deploymentBudget;
   return (
     config.contextBudgetTokens ??
     deploymentBudget ??
@@ -244,15 +268,36 @@ export class OpenAIContextBudgetError extends Error {
   }
 }
 
+type BudgetedRequest = {
+  model: string;
+  input?: unknown;
+  instructions?: string;
+  tools?: unknown;
+  text?: unknown;
+  max_output_tokens?: number;
+};
+
+export function estimateOpenAIRequestTokens(
+  payload: BudgetedRequest,
+  priorInputTokens = 0,
+  reasoningCounts?: OpenAIReasoningTokenCounts,
+) {
+  return (
+    priorInputTokens +
+    estimateOpenAIContextTokens(
+      {
+        input: payload.input,
+        instructions: payload.instructions,
+        tools: payload.tools,
+        text: payload.text,
+      },
+      reasoningCounts,
+    )
+  );
+}
+
 export function assertOpenAIContextBudget(
-  payload: {
-    model: string;
-    input?: unknown;
-    instructions?: string;
-    tools?: unknown;
-    text?: unknown;
-    max_output_tokens?: number;
-  },
+  payload: BudgetedRequest,
   budget?: number,
   priorInputTokens = 0,
   reasoningCounts?: OpenAIReasoningTokenCounts,
@@ -263,17 +308,11 @@ export function assertOpenAIContextBudget(
     payload.max_output_tokens ?? 0,
     budget,
   );
-  const estimate =
-    priorInputTokens +
-    estimateOpenAIContextTokens(
-      {
-        input: payload.input,
-        instructions: payload.instructions,
-        tools: payload.tools,
-        text: payload.text,
-      },
-      reasoningCounts,
-    );
+  const estimate = estimateOpenAIRequestTokens(
+    payload,
+    priorInputTokens,
+    reasoningCounts,
+  );
   if (estimate > limit) throw new OpenAIContextBudgetError(estimate, limit);
   return estimate;
 }

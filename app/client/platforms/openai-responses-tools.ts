@@ -19,8 +19,13 @@ import type { ChatMessageTool } from "@/app/store";
 import type { FunctionToolItem } from "@/app/store/plugin";
 import { fetch as tauriFetch } from "@/app/utils/stream";
 import {
+  assertOpenAIRequestSize,
+  OpenAIRequestSizeError,
+} from "@/app/utils/openai-transport";
+import {
   getAccessRestrictedPublicErrorMessage,
   getPublicUpstreamErrorMessage,
+  hasUpstreamErrorPayload,
 } from "@/app/utils/public-error";
 import Locale from "@/app/locales";
 import type { ResponsesRequestPayload } from "./openai-responses-builder";
@@ -119,7 +124,7 @@ export function adaptPluginToolsForResponses(
       throw new Error(`Duplicate Plugin function name: ${name}`);
     }
     const executor = funcs[name];
-    if (typeof executor !== "function") {
+    if (!Object.hasOwn(funcs, name) || typeof executor !== "function") {
       throw new Error(`Missing executor for Plugin function: ${name}`);
     }
 
@@ -164,6 +169,14 @@ export function getResponseContextTokens(usage?: {
 }
 
 export function presentOpenAIRequestError(error: Error) {
+  if (error instanceof OpenAIRequestSizeError) {
+    return new Error(Locale.Error.OpenAIRequestTooLarge);
+  }
+  if (error.name === "TimeoutError") {
+    return Object.assign(new Error(Locale.Error.OpenAIResponseTimeout), {
+      name: "TimeoutError",
+    });
+  }
   return error instanceof OpenAIContextBudgetError
     ? new Error(
         `${Locale.Error.ContextBudgetExceeded} (${error.estimate} / ${error.budget})`,
@@ -186,7 +199,7 @@ export function extractOpenAIResponsesText(response: any) {
     ? finalItems
     : outputItems.filter((item: any) => item?.phase !== "commentary");
   for (const output of answers) {
-    if (!Array.isArray(output?.content)) continue;
+    if (output?.type !== "message" || !Array.isArray(output.content)) continue;
     for (const content of output.content) {
       if (content?.type === "refusal" && content.refusal) {
         parts.push(content.refusal);
@@ -208,6 +221,7 @@ export function extractOpenAIResponsesText(response: any) {
       item?.phase === "commentary" || item?.phase === "final_answer",
   );
   const text = parts.join("") || (!hasPhase ? outputText : "") || "";
+  if (!text.trim()) return "";
   if (citations.size === 0) return text;
 
   const sources = Array.from(citations.entries())
@@ -219,12 +233,18 @@ export function extractOpenAIResponsesText(response: any) {
 function isResponsesFunctionCall(
   value: unknown,
 ): value is ResponsesFunctionCall {
-  const item = value as Partial<ResponsesFunctionCall> | undefined;
+  const item = value as
+    | (Partial<ResponsesFunctionCall> & { status?: string })
+    | undefined;
   return (
     item?.type === "function_call" &&
+    (item.status === undefined || item.status === "completed") &&
     typeof item.id === "string" &&
+    !!item.id.trim() &&
     typeof item.call_id === "string" &&
+    !!item.call_id.trim() &&
     typeof item.name === "string" &&
+    FUNCTION_NAME_PATTERN.test(item.name) &&
     typeof item.arguments === "string"
   );
 }
@@ -282,15 +302,19 @@ export function createResponsesRoundCollector() {
   const itemIndexes = new Map<string, number>();
   let nextIndex = 0;
   let activeMessageIndex: number | undefined;
-  const callItems = new Map<number, Partial<ResponsesFunctionCall>>();
   let completedResponse: any;
-  let incompleteResponse: any;
+  let incomplete = false;
 
   return {
     consume(event: any) {
       if (!event || typeof event !== "object") return undefined;
 
       if (event.type === "response.error" || event.type === "error") {
+        if (event.code === "upstream_timeout") {
+          throw Object.assign(new Error(Locale.Error.OpenAIResponseTimeout), {
+            name: "TimeoutError",
+          });
+        }
         const detail =
           typeof event.error?.message === "string"
             ? event.error.message
@@ -319,6 +343,11 @@ export function createResponsesRoundCollector() {
         );
       }
 
+      if (event.type === "response.incomplete") {
+        incomplete = true;
+        return;
+      }
+      if (completedResponse || incomplete) return;
       const itemId = event.item_id ?? event.item?.id;
       const isMessagePart =
         typeof event.type === "string" &&
@@ -408,79 +437,107 @@ export function createResponsesRoundCollector() {
           : undefined;
       }
 
+      // Arguments and added items are provisional. Only a completed item or
+      // the final response's output can authorize an executable call.
       if (
-        event.type === "response.output_item.added" &&
-        Number.isInteger(outputIndex) &&
-        event.item?.type === "function_call"
-      ) {
-        callItems.set(outputIndex, { ...event.item });
-      } else if (
-        event.type === "response.function_call_arguments.delta" &&
-        Number.isInteger(outputIndex)
-      ) {
-        const current = callItems.get(outputIndex) ?? {};
-        current.arguments = `${current.arguments ?? ""}${event.delta ?? ""}`;
-        callItems.set(outputIndex, current);
-      } else if (
-        event.type === "response.function_call_arguments.done" &&
-        Number.isInteger(outputIndex)
-      ) {
-        const current = callItems.get(outputIndex) ?? {};
-        current.arguments = String(event.arguments ?? "");
-        callItems.set(outputIndex, current);
-      } else if (
         event.type === "response.output_item.done" &&
         Number.isInteger(outputIndex) &&
         event.item &&
         typeof event.item.type === "string"
       ) {
+        const previous = doneItems.get(outputIndex);
+        if (
+          previous &&
+          (previous.type === "function_call" ||
+            event.item.type === "function_call") &&
+          (previous.id !== event.item.id ||
+            previous.call_id !== event.item.call_id ||
+            previous.name !== event.item.name ||
+            previous.arguments !== event.item.arguments)
+        ) {
+          throw new Error(Locale.Error.OpenAIInvalidToolCall);
+        }
         doneItems.set(outputIndex, { ...event.item });
-        if (event.item.type === "function_call")
-          callItems.set(outputIndex, { ...event.item });
       } else if (event.type === "response.completed" && event.response) {
         completedResponse = event.response;
-      } else if (event.type === "response.incomplete" && event.response) {
-        incompleteResponse = event.response;
       }
 
       return undefined;
     },
 
     complete(): ResponsesRoundResult {
-      if (incompleteResponse) {
-        throw new Error("OpenAI Responses response was incomplete");
+      if (
+        incomplete ||
+        typeof completedResponse?.id !== "string" ||
+        !completedResponse.id.trim() ||
+        hasUpstreamErrorPayload(completedResponse) ||
+        (completedResponse.status !== undefined &&
+          completedResponse.status !== "completed")
+      ) {
+        throw new Error(Locale.Error.OpenAIResponseIncomplete);
       }
 
       // Some gateways supply only a terminal response ID. The same collected
       // message used for display must then become the next turn's replay item.
-      const terminal =
-        Array.isArray(completedResponse?.output) &&
-        completedResponse.output.length
-          ? (completedResponse.output as Record<string, unknown>[])
-          : undefined;
+      const terminal: Record<string, unknown>[] = Array.isArray(
+        completedResponse.output,
+      )
+        ? completedResponse.output
+        : [];
       // A partial terminal output must not discard completed reasoning or tool
       // items. Terminal versions still win for the items they do include.
       const indexed = new Map<number, Record<string, unknown>>(doneItems);
-      if (terminal) {
-        terminal.forEach((item, position) => {
-          const index =
-            typeof item.id === "string"
-              ? itemIndexes.get(item.id) ?? position
-              : position;
-          const captured = messages.get(index);
-          if (item.type === "message" && captured) {
-            messages.set(
-              index,
-              mergeStreamedMessage(captured, item as StreamedMessage),
-            );
-          }
-          indexed.set(index, item);
-        });
-      } else {
-        for (const [index, item] of callItems) {
-          if (!indexed.has(index)) indexed.set(index, item);
+      const terminalCalls = new Map<string, Record<string, unknown>>();
+      terminal.forEach((item, position) => {
+        if (!item || typeof item !== "object") {
+          throw new Error(Locale.Error.OpenAIResponseIncomplete);
         }
-      }
+        if (item.type === "function_call" && typeof item.id === "string") {
+          const seen = terminalCalls.get(item.id);
+          if (seen) {
+            if (
+              seen.call_id !== item.call_id ||
+              seen.name !== item.name ||
+              seen.arguments !== item.arguments
+            ) {
+              throw new Error("Conflicting reuse of function call_id");
+            }
+            return;
+          }
+          terminalCalls.set(item.id, item);
+        }
+        const known =
+          typeof item.id === "string" ? itemIndexes.get(item.id) : undefined;
+        let index = known ?? position;
+        const previous = indexed.get(index) ?? messages.get(index);
+        if (
+          known === undefined &&
+          previous &&
+          (previous.type !== item.type ||
+            (previous.id && item.id && previous.id !== item.id))
+        ) {
+          // A sparse terminal array can start with a previously unseen item.
+          // Never let its local array position overwrite a completed tool.
+          index = nextIndex++;
+        }
+        const earlier = indexed.get(index);
+        if (
+          earlier?.type === "function_call" &&
+          (item.type !== earlier.type ||
+            earlier.call_id !== item.call_id ||
+            earlier.name !== item.name)
+        ) {
+          throw new Error(Locale.Error.OpenAIInvalidToolCall);
+        }
+        const captured = messages.get(index);
+        if (item.type === "message" && captured) {
+          messages.set(
+            index,
+            mergeStreamedMessage(captured, item as StreamedMessage),
+          );
+        }
+        indexed.set(index, item);
+      });
       for (const [index, item] of messages) {
         const content = item.content.filter(Boolean);
         if (
@@ -491,9 +548,7 @@ export function createResponsesRoundCollector() {
         indexed.set(index, {
           ...item,
           content,
-          ...(completedResponse && item.status === "in_progress"
-            ? { status: "completed" }
-            : {}),
+          ...(item.status === "in_progress" ? { status: "completed" } : {}),
         });
       }
       const rawOutput = Array.from(indexed.entries())
@@ -501,7 +556,10 @@ export function createResponsesRoundCollector() {
         .map(([, item]) => item);
       const callSignatures = new Map<string, string>();
       const output = rawOutput.filter((item) => {
-        if (!isResponsesFunctionCall(item)) return true;
+        if (item.type !== "function_call") return true;
+        if (!isResponsesFunctionCall(item)) {
+          throw new Error(Locale.Error.OpenAIInvalidToolCall);
+        }
         const signature = `${item.name}\n${item.arguments}`;
         const previous = callSignatures.get(item.call_id);
         if (previous === undefined) {
@@ -513,21 +571,16 @@ export function createResponsesRoundCollector() {
         }
         return false;
       });
-      const completedCalls = output.filter(isResponsesFunctionCall);
-      const fallbackCalls = Array.from(callItems.entries())
-        .sort(([left], [right]) => left - right)
-        .map(([, item]) => item)
-        .filter(isResponsesFunctionCall);
-      const calls = completedResponse ? completedCalls : fallbackCalls;
+      const calls = output.filter(isResponsesFunctionCall);
+      const text = extractOpenAIResponsesText({ ...completedResponse, output });
+      if (!calls.length && !text)
+        throw new Error(Locale.Error.OpenAIResponseIncomplete);
 
       return {
-        id:
-          typeof completedResponse?.id === "string"
-            ? completedResponse.id
-            : undefined,
+        id: completedResponse.id,
         output,
         calls,
-        text: extractOpenAIResponsesText({ ...completedResponse, output }),
+        text,
         contextTokens: getResponseContextTokens(completedResponse?.usage),
         reasoningTokenCounts: measureOpenAIReasoningTokens(
           output,
@@ -601,9 +654,26 @@ function toolErrorOutput(type: string, message: string) {
   return JSON.stringify({ error: { type, message } });
 }
 
+async function validateToolArguments(
+  schema: ResponsesFunctionTool["parameters"],
+  args: Record<string, unknown>,
+) {
+  // The plugin's OpenAPI schema is non-strict on the wire. Check the actual
+  // arguments here before making a request that may change external state.
+  const [{ default: Ajv }, { default: addFormats }] = await Promise.all([
+    import("ajv"),
+    import("ajv-formats"),
+  ]);
+  const ajv = new Ajv({ strict: false, ownProperties: true, logger: false });
+  addFormats(ajv);
+  const validate = ajv.compile(schema);
+  return !("$async" in validate && validate.$async) && validate(args) === true;
+}
+
 export async function executeResponsesFunctionCalls(params: {
   calls: ResponsesFunctionCall[];
   executors: Record<string, PluginFunctionExecutor>;
+  tools?: ResponsesFunctionTool[];
   signal: AbortSignal;
   executedCalls: Map<string, CachedToolExecution>;
   onBeforeTool?: ToolCallbacks["onBeforeTool"];
@@ -622,11 +692,6 @@ export async function executeResponsesFunctionCalls(params: {
     }
     return false;
   });
-  const pendingCalls = new Map<
-    string,
-    { signature: string; promise: Promise<ResponsesFunctionCallOutput> }
-  >();
-
   const executeOne = async (call: ResponsesFunctionCall) => {
     const signature = `${call.name}\n${call.arguments}`;
     const cached = params.executedCalls.get(call.call_id);
@@ -639,155 +704,151 @@ export async function executeResponsesFunctionCalls(params: {
       }
       return cached.output;
     }
-    const pending = pendingCalls.get(call.call_id);
-    if (pending) {
-      if (pending.signature !== signature) {
-        throw new Error(`Conflicting reuse of call_id ${call.call_id}`);
+    if (params.signal.aborted) throw getAbortReason(params.signal);
+    const uiTool = toUiTool(call);
+    callSafely(params.onBeforeTool, uiTool);
+
+    let args: Record<string, unknown>;
+    const tool = params.tools?.find((item) => item.name === call.name);
+    try {
+      const parsed = JSON.parse(call.arguments);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Function arguments must be a JSON object.");
       }
-      return pending.promise;
+      args = parsed as Record<string, unknown>;
+      if (tool && !(await validateToolArguments(tool.parameters, args))) {
+        throw new Error("Invalid tool arguments.");
+      }
+    } catch {
+      const message =
+        "Function arguments must be a valid JSON object matching the tool schema.";
+      const output = {
+        type: "function_call_output" as const,
+        call_id: call.call_id,
+        output: toolErrorOutput("invalid_arguments", message),
+      };
+      callSafely(params.onAfterTool, {
+        ...uiTool,
+        isError: true,
+        errorMsg: message,
+      });
+      params.executedCalls.set(call.call_id, {
+        signature,
+        output,
+        outcome: "completed",
+      });
+      return output;
     }
 
-    const execution = (async () => {
+    const executor = params.executors[call.name];
+    if (
+      !Object.hasOwn(params.executors, call.name) ||
+      (params.tools && !tool) ||
+      typeof executor !== "function"
+    ) {
+      const message = `Unknown function: ${call.name}`;
+      const output = {
+        type: "function_call_output" as const,
+        call_id: call.call_id,
+        output: toolErrorOutput("unknown_function", message),
+      };
+      callSafely(params.onAfterTool, {
+        ...uiTool,
+        isError: true,
+        errorMsg: message,
+      });
+      params.executedCalls.set(call.call_id, {
+        signature,
+        output,
+        outcome: "completed",
+      });
+      return output;
+    }
+
+    try {
+      const result = await executeWithAbort(
+        () => executor({ ...args }, { signal: params.signal }),
+        params.signal,
+      );
       if (params.signal.aborted) throw getAbortReason(params.signal);
-      const uiTool = toUiTool(call);
-      callSafely(params.onBeforeTool, uiTool);
-
-      let args: Record<string, unknown>;
-      try {
-        const parsed = call.arguments ? JSON.parse(call.arguments) : {};
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          throw new Error("Function arguments must be a JSON object.");
-        }
-        args = parsed as Record<string, unknown>;
-      } catch {
-        const message = "Function arguments are not valid JSON.";
-        const output = {
-          type: "function_call_output" as const,
-          call_id: call.call_id,
-          output: toolErrorOutput("invalid_arguments", message),
-        };
-        callSafely(params.onAfterTool, {
-          ...uiTool,
-          isError: true,
-          errorMsg: message,
-        });
-        params.executedCalls.set(call.call_id, {
-          signature,
-          output,
-          outcome: "completed",
-        });
-        return output;
-      }
-
-      const executor = params.executors[call.name];
-      if (typeof executor !== "function") {
-        const message = `Unknown function: ${call.name}`;
-        const output = {
-          type: "function_call_output" as const,
-          call_id: call.call_id,
-          output: toolErrorOutput("unknown_function", message),
-        };
-        callSafely(params.onAfterTool, {
-          ...uiTool,
-          isError: true,
-          errorMsg: message,
-        });
-        params.executedCalls.set(call.call_id, {
-          signature,
-          output,
-          outcome: "completed",
-        });
-        return output;
-      }
-
-      try {
-        const result = await executeWithAbort(
-          () => executor({ ...args }, { signal: params.signal }),
-          params.signal,
-        );
-        if (params.signal.aborted) throw getAbortReason(params.signal);
-        const responseLike = result as {
-          status?: number;
-          statusText?: string;
-          data?: unknown;
-        };
-        if (
-          typeof responseLike?.status === "number" &&
-          (responseLike.status <= 0 || responseLike.status >= 500)
-        ) {
-          throw new ToolExecutionOutcomeUnknownError();
-        }
-        if (
-          typeof responseLike?.status === "number" &&
-          responseLike.status >= 300
-        ) {
-          const message = `Tool request failed (HTTP ${responseLike.status}).`;
-          const output = {
-            type: "function_call_output" as const,
-            call_id: call.call_id,
-            output: toolErrorOutput("tool_error", message),
-          };
-          callSafely(params.onAfterTool, {
-            ...uiTool,
-            isError: true,
-            errorMsg: message,
-          });
-          params.executedCalls.set(call.call_id, {
-            signature,
-            output,
-            outcome: "completed",
-          });
-          return output;
-        }
-        const content = stringifyToolResult(
-          typeof responseLike?.status === "number"
-            ? responseLike.data ?? responseLike.statusText
-            : result,
-        );
-        const output = {
-          type: "function_call_output" as const,
-          call_id: call.call_id,
-          output: content,
-        };
-        callSafely(params.onAfterTool, {
-          ...uiTool,
-          content,
-          isError: false,
-        });
-        params.executedCalls.set(call.call_id, {
-          signature,
-          output,
-          outcome: "completed",
-        });
-        return output;
-      } catch (error) {
-        if (params.signal.aborted) {
-          throw getAbortReason(params.signal);
-        }
-        const output = {
-          type: "function_call_output" as const,
-          call_id: call.call_id,
-          output: toolErrorOutput(
-            "tool_outcome_unknown",
-            TOOL_OUTCOME_UNKNOWN_MESSAGE,
-          ),
-        };
-        callSafely(params.onAfterTool, {
-          ...uiTool,
-          isError: true,
-          errorMsg: TOOL_OUTCOME_UNKNOWN_MESSAGE,
-        });
-        params.executedCalls.set(call.call_id, {
-          signature,
-          output,
-          outcome: "unknown",
-        });
+      const responseLike = result as {
+        status?: number;
+        statusText?: string;
+        data?: unknown;
+      };
+      if (
+        typeof responseLike?.status === "number" &&
+        (responseLike.status <= 0 || responseLike.status >= 500)
+      ) {
         throw new ToolExecutionOutcomeUnknownError();
       }
-    })();
-
-    pendingCalls.set(call.call_id, { signature, promise: execution });
-    return execution;
+      if (
+        typeof responseLike?.status === "number" &&
+        responseLike.status >= 300
+      ) {
+        const message = `Tool request failed (HTTP ${responseLike.status}).`;
+        const output = {
+          type: "function_call_output" as const,
+          call_id: call.call_id,
+          output: toolErrorOutput("tool_error", message),
+        };
+        callSafely(params.onAfterTool, {
+          ...uiTool,
+          isError: true,
+          errorMsg: message,
+        });
+        params.executedCalls.set(call.call_id, {
+          signature,
+          output,
+          outcome: "completed",
+        });
+        return output;
+      }
+      const content = stringifyToolResult(
+        typeof responseLike?.status === "number"
+          ? responseLike.data ?? responseLike.statusText
+          : result,
+      );
+      const output = {
+        type: "function_call_output" as const,
+        call_id: call.call_id,
+        output: content,
+      };
+      callSafely(params.onAfterTool, {
+        ...uiTool,
+        content,
+        isError: false,
+      });
+      params.executedCalls.set(call.call_id, {
+        signature,
+        output,
+        outcome: "completed",
+      });
+      return output;
+    } catch (error) {
+      if (params.signal.aborted) {
+        throw getAbortReason(params.signal);
+      }
+      const output = {
+        type: "function_call_output" as const,
+        call_id: call.call_id,
+        output: toolErrorOutput(
+          "tool_outcome_unknown",
+          TOOL_OUTCOME_UNKNOWN_MESSAGE,
+        ),
+      };
+      callSafely(params.onAfterTool, {
+        ...uiTool,
+        isError: true,
+        errorMsg: TOOL_OUTCOME_UNKNOWN_MESSAGE,
+      });
+      params.executedCalls.set(call.call_id, {
+        signature,
+        output,
+        outcome: "unknown",
+      });
+      throw new ToolExecutionOutcomeUnknownError();
+    }
   };
 
   const settled = await Promise.all(
@@ -853,6 +914,17 @@ export async function runOpenAIResponsesToolLoop(params: {
   const callSignatures = new Map<string, string>();
   const trace: Record<string, unknown>[] = [];
   const statelessHistory = normalizeInputToArray(params.initialPayload.input);
+  for (const item of statelessHistory) {
+    if (
+      item &&
+      typeof item === "object" &&
+      "type" in item &&
+      item.type === "function_call_output" &&
+      typeof item.call_id === "string"
+    ) {
+      callSignatures.set(item.call_id, "historical");
+    }
+  }
   let payload: ResponsesRequestPayload = {
     ...params.initialPayload,
     input: Array.isArray(params.initialPayload.input)
@@ -964,7 +1036,12 @@ export async function runOpenAIResponsesToolLoop(params: {
       if (params.controller.signal.aborted) {
         throw getAbortReason(params.controller.signal);
       }
+      if (!round.id?.trim() || (!round.calls.length && !round.text.trim())) {
+        throw new Error(Locale.Error.OpenAIResponseIncomplete);
+      }
       for (const call of round.calls) {
+        if (!isResponsesFunctionCall(call))
+          throw new Error(Locale.Error.OpenAIInvalidToolCall);
         const signature = `${call.name}\n${call.arguments}`;
         const previous = callSignatures.get(call.call_id);
         if (previous !== undefined) {
@@ -981,10 +1058,7 @@ export async function runOpenAIResponsesToolLoop(params: {
 
       if (round.calls.length === 0) {
         activeCalls = [];
-        if (params.initialPayload.store === true && !round.id) {
-          throw new Error("Stored Responses completion is missing an ID");
-        }
-        const answer = round.text || visibleText;
+        const answer = round.text;
         const metadata: OpenAIResponsesTraceMetadata = {
           openaiResponseId: round.id,
           openaiResponseStored: params.initialPayload.store === true,
@@ -1024,6 +1098,9 @@ export async function runOpenAIResponsesToolLoop(params: {
 
       const outputs = await executeResponsesFunctionCalls({
         calls: round.calls,
+        tools: params.initialPayload.tools?.filter(
+          (tool): tool is ResponsesFunctionTool => tool.type === "function",
+        ),
         executors: params.executors,
         signal: params.controller.signal,
         executedCalls,
@@ -1034,11 +1111,6 @@ export async function runOpenAIResponsesToolLoop(params: {
       activeCalls = [];
 
       if (params.initialPayload.store === true) {
-        if (!round.id) {
-          throw new Error(
-            "Stored Responses tool continuation is missing an ID",
-          );
-        }
         priorInputTokens = contextTokens;
         replayMeasurements = {};
         payload = {
@@ -1090,6 +1162,10 @@ export async function sendOpenAIResponsesSseRound(params: {
   timeoutMs: number;
   onUpdate?: ToolCallbacks["onUpdate"];
 }) {
+  if (params.controller.signal.aborted)
+    throw getAbortReason(params.controller.signal);
+  const body = JSON.stringify(params.payload);
+  assertOpenAIRequestSize(body);
   const collector = createResponsesRoundCollector();
   let response: Response | undefined;
   let visibleText = "";
@@ -1108,7 +1184,7 @@ export async function sendOpenAIResponsesSseRound(params: {
       fetch: tauriFetch as any,
       method: "POST",
       headers: params.headers,
-      body: JSON.stringify(params.payload),
+      body,
       signal: params.controller.signal,
       openWhenHidden: true,
       async onopen(res) {
@@ -1120,7 +1196,13 @@ export async function sendOpenAIResponsesSseRound(params: {
       },
       onmessage(message) {
         if (!message.data || message.data === "[DONE]") return;
-        const display = collector.consume(JSON.parse(message.data));
+        let event: unknown;
+        try {
+          event = JSON.parse(message.data);
+        } catch {
+          throw new Error(Locale.Error.OpenAIResponseIncomplete);
+        }
+        const display = collector.consume(event);
         if (!display) return;
         if (display.kind === "commentary") {
           commentaryText += display.delta;
@@ -1152,25 +1234,27 @@ export async function sendOpenAIResponsesSseRound(params: {
       },
     });
 
+    if (params.controller.signal.aborted)
+      throw getAbortReason(params.controller.signal);
     const round = collector.complete();
-    if (!round.id) {
-      throw new Error("OpenAI Responses stream ended without a completion");
-    }
     if (round.text && round.text !== visibleText) {
       visibleText = round.text;
       params.onUpdate?.(visibleText, round.text);
     }
-    return {
-      ...round,
-      text: round.text || (hasOutputText ? visibleText : ""),
-      response,
-    };
+    return { ...round, response };
   } finally {
     clearTimeout(timeoutId);
   }
 }
 
 export async function getOpenAIResponsesStreamError(response: Response) {
+  if (response.status === 413)
+    return new Error(Locale.Error.OpenAIRequestTooLarge);
+  if (response.status === 504) {
+    return Object.assign(new Error(Locale.Error.OpenAIResponseTimeout), {
+      name: "TimeoutError",
+    });
+  }
   const statusMessage = getAccessRestrictedPublicErrorMessage({
     response,
     message: Locale.Error.AccessRestricted,

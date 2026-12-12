@@ -1,3 +1,97 @@
+.model-groups {
+  color: var(--black);
+  min-width: 0;
+
+  h3,
+  summary {
+    margin: 0;
+    padding: 14px 12px;
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.4;
+  }
+
+  summary {
+    cursor: pointer;
+
+    &:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: -3px;
+    }
+  }
+
+  section + section,
+  details {
+    border-top: 1px solid var(--ui-lib-divider-color);
+  }
+
+  select {
+    min-height: 36px;
+    text-overflow: ellipsis;
+  }
+}
+
+.setting-description,
+.adjustments,
+.budget-field [role="alert"] {
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.setting-description {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-top: 4px;
+  color: color-mix(in srgb, var(--black) 75%, transparent);
+}
+
+.setting-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--black) 6%, transparent);
+}
+
+.setting-value {
+  flex-shrink: 0;
+  max-width: 48%;
+  text-align: right;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.adjustments {
+  background: color-mix(in srgb, var(--primary) 8%, transparent);
+  padding: 10px 12px;
+  margin: 12px;
+  border-radius: 8px;
+
+  p {
+    margin: 0;
+  }
+}
+
+.budget-field {
+  flex: 0 0 160px;
+  display: grid;
+  gap: 4px;
+
+  input[type="number"] {
+    min-width: 0;
+    width: 100%;
+  }
+
+  [role="alert"] {
+    color: color-mix(in srgb, #d33 70%, var(--black));
+  }
+}
+
 .gpt56-capability-select {
   --gpt56-capability-select-width: clamp(104px, 31vw, 148px);
 
@@ -118,6 +212,26 @@
 }
 
 @media screen and (max-width: 600px) {
+  .model-groups {
+    section > div,
+    details > div {
+      align-items: stretch;
+      flex-direction: column;
+      gap: 8px;
+
+      > :last-child:not(input[type="checkbox"]) {
+        width: 100%;
+        max-width: 100%;
+        flex: none;
+        text-align: left;
+      }
+    }
+
+    select {
+      min-height: 42px;
+    }
+  }
+
   .context-budget-item {
     align-items: stretch;
     flex-direction: column;

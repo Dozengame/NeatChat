@@ -22,11 +22,23 @@ import { ChatControllerPool } from "../app/client/controller";
 import type { ChatOptions } from "../app/client/types";
 import { StoreKey } from "../app/constant";
 import { useAccessStore } from "../app/store/access";
-import { useChatStore } from "../app/store/chat";
+import {
+  createMessage,
+  useChatStore,
+  type ChatSession,
+} from "../app/store/chat";
 import { DEFAULT_CONFIG, useAppConfig } from "../app/store/config";
 import { useSyncStore } from "../app/store/sync";
 import { createSyncClient } from "../app/utils/cloud";
-import { getLocalAppState, setLocalAppState } from "../app/utils/sync";
+import {
+  getLocalAppState,
+  mergeAppState,
+  setLocalAppState,
+} from "../app/utils/sync";
+import {
+  removeChatMessage,
+  setContextBoundary,
+} from "../app/utils/context-boundary";
 
 const chat = jest.fn<Promise<void>, [ChatOptions]>();
 
@@ -173,5 +185,157 @@ test.each(["error", "abort"])(
     } finally {
       errorLog.mockRestore();
     }
+  },
+);
+
+function withChats(...sessions: ChatSession[]) {
+  const state = getLocalAppState();
+  state[StoreKey.Chat].sessions = sessions;
+  state[StoreKey.Chat].currentSessionIndex = 0;
+  return state;
+}
+
+test.each([true, false])(
+  "a restored context wins over an older clear even after reloading (remote restore=%s)",
+  async (incoming) => {
+    const session = useChatStore.getState().ensureCurrentSessionSaved();
+    session.messages = [
+      createMessage({ role: "user", content: "before" }),
+      createMessage({ role: "assistant", content: "reply" }),
+    ];
+    setContextBoundary(session, true);
+    session.messages.push(createMessage({ role: "user", content: "after" }));
+    const cleared = withChats({
+      ...session,
+      lastUpdate: Date.now() + 10000,
+      memoryPrompt: "stale",
+      lastSummarizeIndex: 3,
+    });
+    setContextBoundary(session, false);
+    const version = session.contextBoundaryVersion;
+    expect(version).toBeGreaterThan(
+      cleared[StoreKey.Chat].sessions[0].contextBoundaryVersion!,
+    );
+    const restored = withChats({ ...session });
+    const result = incoming
+      ? mergeAppState(cleared, restored)
+      : mergeAppState(restored, cleared);
+    const olderClear = {
+      ...session,
+      contextBoundaryVersion: version! - 1,
+      clearContextIndex: 2,
+    };
+    const again = mergeAppState(
+      JSON.parse(JSON.stringify(result)),
+      withChats(olderClear),
+    );
+    setLocalAppState(again);
+    const live = useChatStore.getState().currentSession();
+    expect(live.contextBoundaryVersion).toBe(version);
+    expect(live.clearContextIndex).toBeUndefined();
+    expect(live.memoryPrompt).toBe("");
+    const messages = await useChatStore.getState().getMessagesWithMemory();
+    expect(messages.map((m) => m.content)).toContain("before");
+    const concurrent = { ...olderClear, contextBoundaryVersion: version };
+    expect(
+      mergeAppState(withChats(live), withChats(concurrent))[StoreKey.Chat]
+        .sessions[0].clearContextIndex,
+    ).toBe(2);
+    const latest = { ...live };
+    setContextBoundary(latest, true);
+    latest.clearContextIndex = 1;
+    expect(
+      mergeAppState(withChats(olderClear), withChats(latest))[StoreKey.Chat]
+        .sessions[0].clearContextIndex,
+    ).toBe(1);
+    setLocalAppState(mergeAppState(withChats(live), withChats(latest)));
+    const after = await useChatStore.getState().getMessagesWithMemory();
+    expect(after.map((m) => m.content)).not.toContain("before");
+  },
+);
+
+test("old backups remove only unchanged retired built-in context before the next request", async () => {
+  const session = useChatStore.getState().ensureCurrentSessionSaved();
+  const preset = createMessage({
+    id: "mentor-1",
+    role: "assistant",
+    content: "我已经准备好了。",
+  });
+  const edited = { ...preset, content: "User revision" };
+  const custom = { ...preset, id: "custom", content: "Pinned message" };
+  const mask = {
+    ...session.mask,
+    builtin: true,
+    syncGlobalConfig: false,
+    modelConfig: { ...session.mask.modelConfig, model: "gpt-6.3-astra" },
+    context: [preset, edited, custom],
+  };
+  const imported = {
+    ...session,
+    mask,
+    id: "remote",
+    messages: [createMessage({ content: "question" })],
+  };
+  const other = {
+    ...imported,
+    id: "custom",
+    mask: { ...mask, builtin: false },
+  };
+  const merged = mergeAppState(withChats(), withChats(imported, other));
+  expect(
+    merged[StoreKey.Chat].sessions.find((s) => s.id === "custom")?.mask.context,
+  ).toEqual(mask.context);
+  expect(imported.mask.context).toHaveLength(3);
+  setLocalAppState(merged);
+  const target = useChatStore
+    .getState()
+    .sessions.find((s) => s.id === "remote")!;
+  expect(target.mask).toMatchObject({ ...mask, context: [edited, custom] });
+  const messages = await useChatStore
+    .getState()
+    .getMessagesWithMemory({ session: target });
+  expect(messages.map((m) => m.content)).toEqual(
+    expect.arrayContaining([edited.content, custom.content]),
+  );
+  expect(messages.map((m) => m.content)).not.toContain(preset.content);
+});
+
+test.each([false, true])(
+  "a deleted cleared message remains outside history after importing old backups (reverse=%s)",
+  async (reverse) => {
+    const session = useChatStore.getState().ensureCurrentSessionSaved();
+    const message = (content: string) =>
+      createMessage({
+        role: "user",
+        content,
+        date: "2026-12-12T00:00:00.000Z",
+      });
+    const a = message("A"),
+      b = message("B"),
+      c = message("C");
+    session.messages = [a, b];
+    const old = withChats({ ...session, messages: [a, b] });
+    setContextBoundary(session, true);
+    session.messages.push(c);
+    removeChatMessage(session, b.id);
+    // A round trip with no copy of B must not lose its cleared identity.
+    const between = mergeAppState(
+      withChats(session),
+      withChats({ ...session }),
+    );
+    const updated = JSON.parse(JSON.stringify(between));
+    setLocalAppState(
+      reverse ? mergeAppState(old, updated) : mergeAppState(updated, old),
+    );
+    const live = useChatStore.getState().currentSession();
+    const contents = async () =>
+      (await useChatStore.getState().getMessagesWithMemory())
+        .filter((m) => m.role === "user")
+        .map((m) => m.content);
+    expect(await contents()).toEqual(["C"]);
+    const restored = { ...live };
+    setContextBoundary(restored, false);
+    setLocalAppState(mergeAppState(withChats(live), withChats(restored)));
+    expect(await contents()).toEqual(["A", "B", "C"]);
   },
 );

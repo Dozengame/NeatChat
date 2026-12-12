@@ -1,4 +1,4 @@
-import type { McpClientData, McpConfigData } from "./types";
+import type { McpClientData } from "./types";
 
 export const clientsMap = new Map<string, McpClientData>();
 
@@ -35,15 +35,12 @@ export function runMcpConfigMutation<T>(
   return tracked;
 }
 
-let initializeMcpSystemPromise: Promise<McpConfigData | undefined> | null =
-  null;
+let initializeMcpSystemPromise: Promise<void> | null = null;
 
 export function getInitializeMcpSystemPromise() {
   return initializeMcpSystemPromise;
 }
 
-export function setInitializeMcpSystemPromise(
-  promise: Promise<McpConfigData | undefined> | null,
-) {
+export function setInitializeMcpSystemPromise(promise: Promise<void> | null) {
   initializeMcpSystemPromise = promise;
 }

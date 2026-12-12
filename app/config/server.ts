@@ -9,6 +9,7 @@ import {
   OPENAI_RESPONSES_DEFAULT_COMPRESS_MESSAGE_LENGTH_THRESHOLD,
   OPENAI_RESPONSES_DEFAULT_MODEL,
   OPENAI_RESPONSES_DEFAULT_TEMPERATURE,
+  parseOpenAIDisabledFeatures,
   parseOpenAICompressMessageLengthThreshold,
   parseOpenAIMaxOutputTokens,
   parseOpenAIResponsesInputImageDetail,
@@ -82,6 +83,7 @@ declare global {
       OPENAI_MAX_OUTPUT_TOKENS?: string; // responses api max_output_tokens
       OPENAI_TEXT_VERBOSITY?: string; // responses api text verbosity
       OPENAI_COMPRESS_MESSAGE_LENGTH_THRESHOLD?: string; // default history compression threshold
+      OPENAI_RESPONSES_DISABLED_FEATURES?: string;
       OPENAI_CONTEXT_BUDGET_TOKENS?: string;
       DEFAULT_CUSTOM_INSTRUCTIONS?: string;
       WEBUI_CONFIG_VERSION?: string; // public config version
@@ -339,6 +341,9 @@ export const getServerSideConfig = () => {
     openaiPromptCacheMode,
     openaiPromptCacheKey,
     openaiCompressMessageLengthThreshold,
+    openaiDisabledFeatures: parseOpenAIDisabledFeatures(
+      process.env.OPENAI_RESPONSES_DISABLED_FEATURES,
+    ),
     openaiContextBudgetTokens: parseContextBudgetTokens(
       process.env.OPENAI_CONTEXT_BUDGET_TOKENS,
     ),

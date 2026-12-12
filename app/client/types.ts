@@ -1,7 +1,10 @@
 import type { OpenAIReasoningTokenCounts } from "../utils/context-budget";
 import type { ChatMessageTool } from "../store/chat";
 import type { ModelType } from "../store/config";
-import type { OpenAIChatReasoningEffort } from "../utils/openai-responses";
+import type {
+  OpenAIChatReasoningEffort,
+  OpenAIRequestPurpose,
+} from "../utils/openai-responses";
 import type {
   DalleStyle,
   OpenAIImageBackground,
@@ -44,6 +47,7 @@ export interface OpenAIResponsesTraceMetadata {
 
 export interface RequestMessage {
   role: MessageRole;
+  openaiSearchInput?: string;
   openaiInstructionScope?: "stable" | "turn";
   openaiContinuation?: OpenAIResponsesContinuation;
   model?: string;
@@ -84,6 +88,8 @@ export interface SpeechOptions {
 
 export interface ChatOptions {
   messages: RequestMessage[];
+  openaiSearchInput?: string;
+  openaiPurpose?: OpenAIRequestPurpose;
   config: LLMConfig;
   allowTools?: boolean;
   openaiContextBudget?: number;

@@ -35,6 +35,17 @@ describe("buildOpenAIModelTestRequest", () => {
     });
   });
 
+  test("uses a bounded GPT-6 probe without inheriting the default model's scalar", () => {
+    expect(
+      buildOpenAIModelTestRequest("gpt-6.3-astra", {
+        defaultModel: "gpt-6-luna",
+        openaiReasoningEffort: "xhigh",
+      }),
+    ).toMatchObject({
+      max_output_tokens: 1024,
+      reasoning: { effort: "medium" },
+    });
+  });
   test("uses the probe-sized fallback when no server limit is configured", () => {
     expect(
       buildOpenAIModelTestRequest("gpt-5.6-luna", {
@@ -196,6 +207,20 @@ describe("getOpenAIModelTestResult", () => {
     { type: "message", content: [{ type: "output_text", text: "Hello" }] },
   ];
 
+  test("a progress event confirms connectivity, not final output or tool support", () => {
+    expect(
+      evaluate({
+        status: "completed",
+        output_text: "working",
+        output: [{ ...output[0], phase: "commentary" }],
+      }),
+    ).toMatchObject({
+      reachable: true,
+      generated: false,
+      success: false,
+      capabilitiesTested: false,
+    });
+  });
   test("requires completed status and visible output", () => {
     expect(evaluate({ status: "completed", output })).toMatchObject({
       success: true,
