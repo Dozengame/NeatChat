@@ -14147,6 +14147,14 @@ describe("Gemini visual migration shell", () => {
     );
 
     expect(maskPage).toContain('styles["mask-page"]');
+    expect(maskPage).toContain('styles["mask-presets"]');
+    expect(pluginPage).not.toContain('styles["mask-presets"]');
+    const presets = readCssBlock(maskPageBodyBlock, "&.mask-presets");
+    expect(presets).toContain("flex: 1");
+    expect(presets).toContain("grid-template-columns: minmax(0, 880px)");
+    expect(presets).toContain("grid-auto-rows: max-content");
+    expect(presets).toContain("justify-content: center");
+    expect(presets).toContain("padding-inline: 32px");
     expect(maskPage).toContain('styles["mask-filter"]');
     expect(maskPage).toContain('styles["mask-search-box"]');
     expect(maskPage).toContain('styles["mask-search-clear"]');

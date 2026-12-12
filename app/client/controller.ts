@@ -1,4 +1,5 @@
 import type { ChatMessage } from "../store/chat-types";
+import { isOpenAIImageGenerationModel } from "../utils/openai-image";
 
 // To store message streaming controller
 export const ChatControllerPool = {
@@ -61,6 +62,8 @@ export function recoverInterruptedStreams(session: {
     message.streaming = false;
     message.isError = true;
     if (message.role === "assistant") {
+      if (isOpenAIImageGenerationModel(message.model))
+        message.imagePlaceholder = true;
       const user = session.messages[index - 1];
       if (user?.role === "user") user.isError = true;
     }

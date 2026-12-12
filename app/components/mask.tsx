@@ -600,7 +600,7 @@ export function MaskPage() {
           </div>
         </div>
 
-        <div className={styles["mask-page-body"]}>
+        <div className={clsx(styles["mask-page-body"], styles["mask-presets"])}>
           <p className={styles["mask-guide"]}>{Locale.Mask.Page.Guide}</p>
           <div
             className={styles["mask-categories"]}

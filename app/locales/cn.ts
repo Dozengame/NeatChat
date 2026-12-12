@@ -56,6 +56,7 @@ const cn = {
     SubTitle: (count: number) => `共 ${count} 条对话`,
     EditMessage: {
       Title: "编辑消息记录",
+      EmptyImagePrompt: "待确认的图片描述不能为空。请填写描述或删除这条预览。",
       Topic: {
         Title: "聊天主题",
         SubTitle: "更改当前聊天主题",
@@ -156,6 +157,9 @@ const cn = {
       UploadImageDescription: "添加视觉参考",
       UploadFile: "上传文件",
       UploadFileDescription: "PDF、文档、代码或数据",
+      CreateImage: "图片创作",
+      ResumeImage: "继续改图",
+      ImageModeDescription: "切换到图片模式",
       ImageUploadUnavailable: "当前模型不支持图片附件",
       PromptLibrary: "提示词库",
       PromptLibraryDescription: "插入可复用提示词",
