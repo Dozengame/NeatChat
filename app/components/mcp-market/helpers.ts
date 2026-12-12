@@ -1,4 +1,6 @@
+import Locale from "../../locales";
 import type {
+  ArgsMapping,
   McpConfigData,
   PresetServer,
   ServerConfig,
@@ -15,8 +17,16 @@ export interface ConfigProperty {
 
 export function getOperationStatusType(message: string) {
   const normalizedMessage = message.toLowerCase();
-  if (normalizedMessage.includes("stopping")) return "stopping";
-  if (normalizedMessage.includes("starting")) return "starting";
+  if (
+    message === Locale.Mcp.Market.Operations.Stopping ||
+    normalizedMessage.includes("stopping")
+  )
+    return "stopping";
+  if (
+    message === Locale.Mcp.Market.Operations.Starting ||
+    normalizedMessage.includes("starting")
+  )
+    return "starting";
   if (normalizedMessage.includes("error")) return "error";
   return "default";
 }
@@ -51,6 +61,19 @@ export function buildServerConfigFromPreset(
   };
 }
 
+function isPathParameter(mapping: ArgsMapping) {
+  return (
+    mapping.type === "param" &&
+    (mapping.param === "--directory" || mapping.param === "--db-path")
+  );
+}
+
+export function validMcpPath(path: unknown): path is string {
+  return (
+    typeof path === "string" && !!path.trim() && !/^\s*-|[\r\n\0]/.test(path)
+  );
+}
+
 export function buildUserConfigFromServer(
   preset: PresetServer | undefined,
   config: McpConfigData | undefined,
@@ -61,6 +84,13 @@ export function buildUserConfigFromServer(
 
   return Object.entries(preset.argsMapping || {}).reduce<Record<string, any>>(
     (nextConfig, [key, mapping]) => {
+      if (isPathParameter(mapping) && mapping.param) {
+        const args = currentConfig.args ?? [];
+        const index = args.indexOf(mapping.param);
+        return index < 0
+          ? nextConfig
+          : { ...nextConfig, [key]: args[index + 1] };
+      }
       if (mapping.type === "spread") {
         const startPos = mapping.position ?? 0;
         return {
@@ -106,6 +136,15 @@ export function buildConfiguredServerConfig(
     (nextArgs, [key, mapping]) => {
       const value = userConfig[key];
 
+      if (isPathParameter(mapping) && mapping.param) {
+        if (!validMcpPath(value)) throw new Error("Invalid MCP path");
+        // uv takes the working directory before 'run'. SQLite reads its path
+        // after the server name. Keep every path a single argument.
+        const pair = [mapping.param, value];
+        return mapping.param === "--directory"
+          ? [...pair, ...nextArgs]
+          : [...nextArgs, ...pair];
+      }
       if (mapping.type === "spread" && Array.isArray(value)) {
         return insertArgs(nextArgs, mapping.position ?? 0, value);
       }

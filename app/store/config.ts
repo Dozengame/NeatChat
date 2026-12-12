@@ -144,7 +144,8 @@ export type AppConfig = {
   enableCodeFold: boolean;
   enableCustomInstructions: boolean;
   customInstructionsOverride: string | null;
-  disablePromptHint: boolean;
+  webSearchMode: "auto" | "off" | "on";
+  imagePromptOptimization: boolean;
   dontShowMaskSplashScreen: boolean;
   hideBuiltinMasks: boolean;
   customModels: string;
@@ -177,7 +178,8 @@ export const DEFAULT_CONFIG: AppConfig = {
   enableCodeFold: true,
   enableCustomInstructions: true,
   customInstructionsOverride: null,
-  disablePromptHint: false,
+  webSearchMode: "auto",
+  imagePromptOptimization: true,
   dontShowMaskSplashScreen: true,
   hideBuiltinMasks: false,
   customModels: "",

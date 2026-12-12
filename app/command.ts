@@ -76,7 +76,10 @@ export function useChatCommand(commands: ChatCommands = EMPTY_CHAT_COMMANDS) {
 
   function match(userInput: string) {
     const command = extractChatCommand(userInput);
-    const matched = typeof commands[command] === "function";
+    const matched =
+      ChatCommandPrefix.test(userInput) &&
+      Object.prototype.hasOwnProperty.call(commands, command) &&
+      typeof commands[command] === "function";
 
     return {
       matched,

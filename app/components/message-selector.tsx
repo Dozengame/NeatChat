@@ -1,18 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
-import { ChatMessage, useChatStore } from "../store/chat";
-import { useAppConfig } from "../store/config";
+import type { ChatMessage, ChatSession } from "../store/chat";
 import { Updater } from "../typing";
 import { IconButton } from "./button";
 import { MaskAvatar } from "./mask";
 import Locale from "../locales";
 
 import styles from "./message-selector.module.scss";
-import { getMessageTextContent, hasMessageContent } from "../utils";
+import { conversationText as getMessageTextContent } from "./conversation-content";
+import { ConversationCopy as copy } from "../locales/conversations";
 import clsx from "clsx";
-
-function isValidSelectableMessage(message: ChatMessage) {
-  return hasMessageContent(message);
-}
 
 function useShiftRange() {
   const [startIndex, setStartIndex] = useState<number>();
@@ -49,6 +45,7 @@ function useShiftRange() {
 
   return {
     getRangeForClick,
+    resetRange: () => setStartIndex(undefined),
   };
 }
 
@@ -71,58 +68,42 @@ export function useMessageSelector(initialSelection?: Iterable<string>) {
 }
 
 export function MessageSelector(props: {
+  messages: ChatMessage[];
+  mask: ChatSession["mask"];
   selection: Set<string>;
   updateSelection: Updater<Set<string>>;
 }) {
-  const LATEST_COUNT = 4;
-  const chatStore = useChatStore();
-  const session = chatStore.currentSession();
-  const allMessages = useMemo(() => {
-    let startIndex = Math.max(0, session.clearContextIndex ?? 0);
-    if (startIndex === session.messages.length - 1) {
-      startIndex = 0;
-    }
-    return session.messages.slice(startIndex);
-  }, [session.messages, session.clearContextIndex]);
-
+  const [searchInput, setSearchInput] = useState("");
+  const [query, setQuery] = useState("");
+  const { getRangeForClick, resetRange } = useShiftRange();
+  const doSearch = (text: string) => {
+    resetRange();
+    setQuery(text.trim().toLowerCase());
+  };
   const messages = useMemo(
     () =>
-      allMessages.filter(
-        (m, i) =>
-          m.id && // message must have id
-          isValidSelectableMessage(m) &&
-          (i >= allMessages.length - 1 ||
-            isValidSelectableMessage(allMessages[i + 1])),
-      ),
-    [allMessages],
+      query
+        ? props.messages.filter((m) =>
+            getMessageTextContent(m).toLowerCase().includes(query),
+          )
+        : props.messages,
+    [props.messages, query],
   );
   const messageCount = messages.length;
-  const config = useAppConfig();
-
-  const [searchInput, setSearchInput] = useState("");
-  const [searchIds, setSearchIds] = useState(new Set<string>());
-  const isInSearchResult = (id: string) => {
-    return searchInput.length === 0 || searchIds.has(id);
-  };
-  const doSearch = (text: string) => {
-    const searchResults = new Set<string>();
-    if (text.length > 0) {
-      messages.forEach((m) =>
-        getMessageTextContent(m).includes(text)
-          ? searchResults.add(m.id!)
-          : null,
-      );
-    }
-    setSearchIds(searchResults);
-  };
-
-  // for range selection
-  const { getRangeForClick } = useShiftRange();
+  const LATEST_COUNT = Math.min(4, messageCount);
+  const hiddenSelected = query
+    ? props.messages.filter(
+        (m) =>
+          props.selection.has(m.id) &&
+          !getMessageTextContent(m).toLowerCase().includes(query),
+      ).length
+    : 0;
 
   const selectAll = () => {
-    props.updateSelection((selection) =>
-      messages.forEach((m) => selection.add(m.id!)),
-    );
+    props.updateSelection((selection) => {
+      selection.clear();
+      messages.forEach((m) => selection.add(m.id!));
+    });
   };
 
   return (
@@ -171,9 +152,16 @@ export function MessageSelector(props: {
         </div>
       </div>
 
+      {hiddenSelected > 0 && (
+        <p role="status">{copy.filtered(hiddenSelected)}</p>
+      )}
       <div className={styles["messages"]}>
+        {messageCount === 0 && (
+          <p role="status">
+            {query ? Locale.SearchChat.Page.NoResult : copy.noMessages}
+          </p>
+        )}
         {messages.map((m, i) => {
-          if (!isInSearchResult(m.id!)) return null;
           const id = m.id!;
           const isSelected = props.selection.has(id);
 
@@ -189,17 +177,20 @@ export function MessageSelector(props: {
                   <div className={styles["empty-avatar"]} />
                 ) : (
                   <MaskAvatar
-                    avatar={session.mask.avatar}
-                    model={m.model || session.mask.modelConfig.model}
+                    avatar={props.mask.avatar}
+                    model={m.model || props.mask.modelConfig.model}
                   />
                 )}
               </div>
               <div className={styles["body"]}>
                 <div className={styles["date"]}>
-                  {new Date(m.date).toLocaleString()}
+                  {m.role === "user"
+                    ? Locale.Export.MessageFromYou
+                    : copy.assistant}{" "}
+                  · {new Date(m.date).toLocaleString()}
                 </div>
                 <div className={clsx(styles["content"], "one-line")}>
-                  {getMessageTextContent(m)}
+                  {getMessageTextContent(m).slice(0, 160)}
                 </div>
               </div>
 
@@ -214,7 +205,8 @@ export function MessageSelector(props: {
                       if (range) {
                         const [start, end] = range;
                         for (let index = start; index <= end; index += 1) {
-                          selection.add(messages[index].id!);
+                          if (messages[index])
+                            selection.add(messages[index].id!);
                         }
                         return;
                       }

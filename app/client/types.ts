@@ -38,6 +38,7 @@ export interface OpenAIResponsesContinuation {
 }
 
 export interface OpenAIResponsesTraceMetadata {
+  imageThumbnail?: string;
   openaiResponseId?: string;
   openaiResponseStored?: boolean;
   openaiResponsesOutput?: unknown[];
@@ -88,6 +89,12 @@ export interface SpeechOptions {
 
 export interface ChatOptions {
   messages: RequestMessage[];
+  imageRequest?: {
+    prompt: string;
+    images: string[];
+    markup?: string;
+    isCurrent?: () => boolean;
+  };
   openaiSearchInput?: string;
   openaiPurpose?: OpenAIRequestPurpose;
   config: LLMConfig;
@@ -105,6 +112,8 @@ export interface ChatOptions {
   ) => void;
   onError?: (err: Error, metadata?: OpenAIResponsesTraceMetadata) => void;
   onController?: (controller: AbortController) => void;
+  /** Must resolve only after the recovery trace has reached local storage. */
+  onToolCheckpoint?: (metadata: OpenAIResponsesTraceMetadata) => Promise<void>;
   onBeforeTool?: (tool: ChatMessageTool) => void;
   onAfterTool?: (tool: ChatMessageTool) => void;
 }

@@ -870,6 +870,7 @@ describe("MCP initialization", () => {
       `${codeHash}.${hashWithSecret(codeHash, "mcp-auth-test-secret")}`;
 
     mockCookieValue = cookieFor(normalHash);
+    await expect(actions.getMcpManagementAccess()).resolves.toBe("denied");
     // Chat users must not receive raw headers, environment or URLs, even
     // when joining another caller's initialization of an existing client.
     await expect(
@@ -912,6 +913,7 @@ describe("MCP initialization", () => {
     );
 
     mockCookieValue = cookieFor(adminHash);
+    await expect(actions.getMcpManagementAccess()).resolves.toBe("allowed");
     await expect(actions.initializeMcpSystem()).resolves.toBeUndefined();
     await expect(actions.activateMcpClient("demo")).resolves.toBeUndefined();
     await expect(actions.getMcpConfigFromFile()).resolves.toMatchObject({
@@ -925,6 +927,9 @@ describe("MCP initialization", () => {
     mockCookieValue = `${normalHash}.forged-signature`;
     await expect(actions.initializeMcpSystem()).rejects.toThrow("Unauthorized");
     await expect(actions.getAllTools()).rejects.toThrow("Unauthorized");
+    mockServerSideConfig.enableMcp = false;
+    await expect(actions.getMcpManagementAccess()).resolves.toBe("disabled");
+    mockServerSideConfig.enableMcp = true;
     mockCookieValue = cookieFor("removed-profile-hash");
     await expect(actions.getAllTools()).rejects.toThrow("Unauthorized");
   });

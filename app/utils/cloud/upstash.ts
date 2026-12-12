@@ -1,6 +1,15 @@
 import { STORAGE_KEY } from "@/app/constant";
 import type { SyncStore } from "@/app/store/sync";
 import { chunks } from "../format";
+import { requestBackup } from "./request";
+import { chunkKey, INDEX_SUFFIX, parseIndex } from "./upstash-protocol";
+import SparkMD5 from "spark-md5";
+
+function newGeneration() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
 
 export type UpstashConfig = SyncStore["upstash"];
 export type UpStashClient = ReturnType<typeof createUpstashClient>;
@@ -8,8 +17,8 @@ export type UpStashClient = ReturnType<typeof createUpstashClient>;
 export function createUpstashClient(store: SyncStore) {
   const config = store.upstash;
   const storeKey = config.username.length === 0 ? STORAGE_KEY : config.username;
-  const chunkCountKey = `${storeKey}-chunk-count`;
-  const chunkIndexKey = (i: number) => `${storeKey}-chunk-${i}`;
+  const chunkCountKey = storeKey + INDEX_SUFFIX;
+  let previousIndex: string | null | undefined;
 
   const proxyUrl =
     store.useProxy && store.proxyUrl.length > 0 ? store.proxyUrl : undefined;
@@ -17,62 +26,116 @@ export function createUpstashClient(store: SyncStore) {
   return {
     async check() {
       try {
-        const res = await fetch(this.path(`get/${storeKey}`, proxyUrl), {
+        await this.redisGet(chunkCountKey);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+
+    async redisGet(key: string): Promise<string | null> {
+      return requestBackup(
+        this.path(`get/${encodeURIComponent(key)}`, proxyUrl),
+        {
           method: "GET",
           headers: this.headers(),
-        });
-        console.log("[Upstash] check", res.status, res.statusText);
-        return [200].includes(res.status);
-      } catch (e) {
-        console.error("[Upstash] failed to check", e);
-      }
-      return false;
+        },
+        async (res) => {
+          if (!res.ok) throw new Error(`Upstash read failed (${res.status})`);
+          const data = await res.json();
+          if (
+            data?.error ||
+            (data?.result !== null && typeof data?.result !== "string")
+          ) {
+            throw new Error("Invalid Upstash read response");
+          }
+          return data.result;
+        },
+      );
     },
 
-    async redisGet(key: string) {
-      const res = await fetch(this.path(`get/${key}`, proxyUrl), {
-        method: "GET",
-        headers: this.headers(),
-      });
-
-      console.log("[Upstash] get key = ", key, res.status, res.statusText);
-      const resJson = (await res.json()) as { result: string };
-
-      return resJson.result;
-    },
-
-    async redisSet(key: string, value: string) {
-      const res = await fetch(this.path(`set/${key}`, proxyUrl), {
-        method: "POST",
-        headers: this.headers(),
-        body: value,
-      });
-
-      console.log("[Upstash] set key = ", key, res.status, res.statusText);
+    async redisWrite(action: "stage" | "publish", key: string, value: string) {
+      return requestBackup(
+        this.path(`${action}/${encodeURIComponent(key)}`, proxyUrl),
+        {
+          method: "POST",
+          headers: this.headers(),
+          body: value,
+        },
+        async (res) => {
+          if (!res.ok) throw new Error(`Upstash write failed (${res.status})`);
+          const data = await res.json();
+          if (action === "publish" && data?.result === 0) {
+            throw new Error("Remote backup changed during sync");
+          }
+          if (action === "publish" && data?.result === -1) {
+            throw new Error("Incomplete backup");
+          }
+          if (data?.error || data?.result !== (action === "stage" ? "OK" : 1)) {
+            throw new Error("Upstash did not confirm the write");
+          }
+        },
+      );
     },
 
     async get() {
-      const chunkCount = Number(await this.redisGet(chunkCountKey));
-      if (!Number.isInteger(chunkCount)) return;
-
-      const chunks = await Promise.all(
-        new Array(chunkCount)
-          .fill(0)
-          .map((_, i) => this.redisGet(chunkIndexKey(i))),
-      );
-      console.log("[Upstash] get full chunks", chunks);
-      return chunks.join("");
+      const raw = await this.redisGet(chunkCountKey);
+      if (raw === null) {
+        previousIndex = null;
+        return "";
+      }
+      const { count, generation, checksum } = parseIndex(raw);
+      const parts: string[] = [];
+      for (let i = 0; i < count; i += 4) {
+        const batch = await Promise.all(
+          Array.from({ length: Math.min(4, count - i) }, (_, offset) =>
+            this.redisGet(chunkKey(storeKey, i + offset, generation)),
+          ),
+        );
+        for (const part of batch) {
+          if (!part) throw new Error("Incomplete backup");
+          parts.push(part);
+        }
+      }
+      const value = parts.join("");
+      // The checksum detects incomplete or mixed generations, not authenticity.
+      if (checksum !== undefined && SparkMD5.hash(value) !== checksum) {
+        throw new Error("Backup checksum mismatch");
+      }
+      previousIndex = raw;
+      return value;
     },
 
     async set(_: string, value: string) {
-      // upstash limit the max request size which is 1Mb for “Free” and “Pay as you go”
-      // so we need to split the data to chunks
-      let index = 0;
-      for await (const chunk of chunks(value)) {
-        await this.redisSet(chunkIndexKey(index), chunk);
-        index += 1;
+      if (!value) throw new Error("Empty backup");
+      const current = await this.redisGet(chunkCountKey);
+      if (previousIndex !== undefined && current !== previousIndex) {
+        throw new Error("Remote backup changed during sync");
       }
-      await this.redisSet(chunkCountKey, index.toString());
+      if (current !== null) parseIndex(current);
+      // Concurrent writers must never share chunk keys, even on first sync.
+      const generation = newGeneration();
+      let count = 0;
+      for (const part of chunks(value)) {
+        await this.redisWrite(
+          "stage",
+          chunkKey(storeKey, count, generation),
+          part,
+        );
+        count += 1;
+      }
+      const index = JSON.stringify({
+        version: 2,
+        count,
+        generation,
+        checksum: SparkMD5.hash(value),
+      });
+      await this.redisWrite(
+        "publish",
+        chunkCountKey,
+        JSON.stringify({ expected: current, next: index }),
+      );
+      previousIndex = index;
     },
 
     headers() {
@@ -101,7 +164,11 @@ export function createUpstashClient(store: SyncStore) {
         u.searchParams.append("endpoint", config.endpoint);
         url = u.toString();
       } catch (e) {
-        url = pathPrefix + path + "?endpoint=" + config.endpoint;
+        url =
+          pathPrefix +
+          path +
+          "?endpoint=" +
+          encodeURIComponent(config.endpoint);
       }
 
       return url;

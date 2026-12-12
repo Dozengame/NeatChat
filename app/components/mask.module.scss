@@ -516,3 +516,37 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+.mask-guide {
+  margin: 0 0 12px;
+  line-height: 1.55;
+  color: var(--mask-list-muted-color);
+  font-size: 14px;
+}
+
+.mask-categories {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+
+  button {
+    background: transparent;
+    border-radius: 10px;
+    padding: 8px 14px;
+    min-height: 40px;
+    border: 1px solid transparent;
+    color: var(--black);
+    cursor: pointer;
+
+    &[aria-pressed="true"] {
+      background: var(--mask-list-hover-background);
+      border-color: var(--mask-filter-focus-border-color);
+      font-weight: 600;
+    }
+
+    &:focus-visible {
+      outline: var(--focus-ring);
+    }
+  }
+}

@@ -6,7 +6,34 @@
 
 .export-content {
   white-space: break-spaces;
+  overflow-wrap: anywhere;
+  max-height: 52dvh;
+  overflow: auto;
   padding: 10px !important;
+}
+
+.scope, .share-review {
+  margin-block: 12px;
+  padding: 10px 12px;
+  background: var(--surface-soft);
+  border-radius: 8px;
+  line-height: 1.6;
+  color: var(--black);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.share-entries {
+  max-height: min(32dvh, 340px);
+  overflow: auto;
+  margin-bottom: 12px;
+  pre {
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--surface-elevated);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
 }
 
 .steps {
@@ -108,6 +135,11 @@
 
     .step {
       flex-grow: 1;
+      min-height: 44px;
+      &:disabled {
+        cursor: default;
+        opacity: 0.5;
+      }
       padding: 5px 10px;
       font-size: 14px;
       color: var(--export-stepper-step-color);
@@ -487,7 +519,12 @@
 
         .message-image {
           width: 100%;
+          height: auto;
           margin-top: 10px;
+        }
+
+        .message-image-multi {
+          object-fit: contain;
         }
 
         .message-images {

@@ -35,6 +35,7 @@ import {
   createConfigFieldMeta,
   isPublicConfigFieldLocked,
   normalizeModelRef,
+  PUBLIC_APP_CONFIG_SCHEMA_VERSION,
   resolveAllowedModelRef,
   splitModelRef,
   type PublicAppConfig,
@@ -52,12 +53,14 @@ import {
   getRegisteredChatStore,
 } from "./chat-state-link";
 import { isGptImage2, OPENAI_IMAGE_DEFAULT_MODEL } from "../utils/openai-image";
+import { withAbortTimeoutResponse } from "../utils/request-timeout";
 
 let isFetchingConfig = false;
 let hasFetchedConfig = false;
 
 const isApp = getClientConfig()?.buildMode === "export";
 const ACCESS_CODE_VALIDATE_TIMEOUT_MS = 15_000;
+const CONFIG_LOAD_TIMEOUT_MS = 15_000;
 
 const DEFAULT_OPENAI_URL = isApp ? OPENAI_BASE_URL : ApiPath.OpenAI;
 
@@ -84,6 +87,7 @@ const DEFAULT_XAI_URL = isApp ? XAI_BASE_URL : ApiPath.XAI;
 const DEFAULT_CHATGLM_URL = isApp ? CHATGLM_BASE_URL : ApiPath.ChatGLM;
 
 const DEFAULT_ACCESS_STATE = {
+  serverConfigError: false,
   accessCode: "",
   validatedAccessCode: "",
   accessCodeValidatedAt: 0,
@@ -181,6 +185,7 @@ export function sanitizeAccessPersistedState<T extends Record<string, any>>(
   return {
     ...state,
     isValidatingAccessCode: false,
+    serverConfigError: false,
   };
 }
 
@@ -257,8 +262,6 @@ function isAllowedModel(
 }
 
 export function applyPublicAppConfig(publicConfig: PublicAppConfig) {
-  hasFetchedConfig = true;
-
   const oldSnapshot = useAppConfig.getState().serverConfigSnapshot;
   const oldAccessState = useAccessStore.getState();
   const serverModelConfig = getServerModelConfig(publicConfig);
@@ -596,7 +599,9 @@ export function applyPublicAppConfig(publicConfig: PublicAppConfig) {
     };
   });
 
-  useAccessStore.setState(() => publicConfigToAccessState(publicConfig));
+  const accessState = publicConfigToAccessState(publicConfig);
+  hasFetchedConfig = true;
+  useAccessStore.setState({ ...accessState, serverConfigError: false });
 }
 
 function runAfterStoreHydration(callback: () => void) {
@@ -621,10 +626,20 @@ function runAfterStoreHydration(callback: () => void) {
   finish();
 }
 
-function applyServerConfig(config: PublicAppConfig) {
-  runAfterStoreHydration(() => {
-    applyPublicAppConfig(config);
-  });
+function readServerConfig(value: PublicAppConfig) {
+  if (
+    value?.schemaVersion !== PUBLIC_APP_CONFIG_SCHEMA_VERSION ||
+    typeof value.configHash !== "string" ||
+    typeof value.serverFlags?.needCode !== "boolean" ||
+    typeof value.legacy?.customModels !== "string" ||
+    !value.defaults ||
+    !value.forced ||
+    !Array.isArray(value.allowedModels) ||
+    !Array.isArray(value.lockedFields)
+  ) {
+    throw new Error("Invalid server configuration");
+  }
+  return value;
 }
 
 export const useAccessStore = createPersistStore(
@@ -809,41 +824,52 @@ export const useAccessStore = createPersistStore(
     hasFetchedServerConfig() {
       return getClientConfig()?.buildMode === "export" || hasFetchedConfig;
     },
-    fetch() {
+    async fetch(retry = false) {
       if (
         isFetchingConfig ||
         hasFetchedConfig ||
+        (get().serverConfigError && !retry) ||
         getClientConfig()?.buildMode === "export"
       ) {
         return;
       }
       isFetchingConfig = true;
-      fetch("/api/config", {
-        method: "post",
-        body: null,
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          ...(get().accessCode
-            ? {
-                Authorization: `Bearer ${ACCESS_CODE_PREFIX}${
-                  get().accessCode
-                }`,
-              }
-            : {}),
-        },
-      })
-        .then((res) => res.json())
-        .then((res: DangerConfig) => {
-          applyServerConfig(res);
-          console.log("[Config] got config from server", res.configHash);
-        })
-        .catch(() => {
-          console.error("[Config] failed to fetch config");
-        })
-        .finally(() => {
-          isFetchingConfig = false;
+      if (retry) set({ serverConfigError: false });
+      try {
+        const controller = new AbortController();
+        const { body } = await withAbortTimeoutResponse({
+          controller,
+          timeoutMs: CONFIG_LOAD_TIMEOUT_MS,
+          operation: () =>
+            fetch("/api/config", {
+              method: "post",
+              signal: controller.signal,
+              headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json",
+                ...(get().accessCode
+                  ? {
+                      Authorization: `Bearer ${ACCESS_CODE_PREFIX}${
+                        get().accessCode
+                      }`,
+                    }
+                  : {}),
+              },
+            }),
+          consume: async (response) => {
+            if (!response.ok)
+              throw new Error("Server configuration unavailable");
+            return readServerConfig(await response.json());
+          },
         });
+        await new Promise<void>(runAfterStoreHydration);
+        applyPublicAppConfig(body);
+      } catch {
+        console.error("[Config] failed to fetch configuration");
+        set({ serverConfigError: true });
+      } finally {
+        isFetchingConfig = false;
+      }
     },
   }),
   {

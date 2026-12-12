@@ -1,0 +1,30 @@
+.screen {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 20px;
+  box-sizing: border-box;
+  min-height: var(--full-height, 100vh);
+  padding: 24px;
+  text-align: center;
+  background: var(--surface);
+  color: var(--black);
+
+  h1 {
+    margin: 0;
+    font-size: 20px;
+    line-height: 1.4;
+  }
+
+  p {
+    margin: 8px auto 0;
+    max-width: 36ch;
+    font-size: 15px;
+    line-height: 1.6;
+  }
+
+  button {
+    min-height: 44px;
+    min-width: 100px;
+  }
+}

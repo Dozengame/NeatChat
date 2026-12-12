@@ -17,11 +17,13 @@ jest.mock("../app/utils/cloud", () => ({
   createSyncClient: jest.fn(),
 }));
 
+import { isToolRetryBlocked } from "../app/utils/rolling-history";
 import { getClientApi } from "../app/client/api";
 import { ChatControllerPool } from "../app/client/controller";
 import type { ChatOptions } from "../app/client/types";
 import { StoreKey } from "../app/constant";
-import { useAccessStore } from "../app/store/access";
+import { buildPublicAppConfig } from "../app/config/public";
+import { applyPublicAppConfig, useAccessStore } from "../app/store/access";
 import {
   createMessage,
   useChatStore,
@@ -34,6 +36,8 @@ import {
   getLocalAppState,
   mergeAppState,
   setLocalAppState,
+  serializeBackup,
+  parseBackup,
 } from "../app/utils/sync";
 import {
   removeChatMessage,
@@ -339,3 +343,292 @@ test.each([false, true])(
     expect(await contents()).toEqual(["A", "B", "C"]);
   },
 );
+
+test("cloud backups omit device secrets and cannot restore legacy credentials or server policy", async () => {
+  useAccessStore.setState({
+    accessCode: "local-secret",
+    validatedAccessCode: "local-secret",
+    openaiApiKey: "client-secret",
+    needCode: true,
+  });
+  useAppConfig.setState({
+    realtimeConfig: {
+      ...DEFAULT_CONFIG.realtimeConfig,
+      apiKey: "realtime-secret",
+    },
+    lastUpdateTime: 1,
+  });
+  const incoming = {
+    [StoreKey.Chat]: { sessions: [] },
+    [StoreKey.Access]: {
+      accessCode: "remote-secret",
+      needCode: false,
+      lastUpdateTime: 100,
+    },
+    [StoreKey.Config]: {
+      lastUpdateTime: 100,
+      fontSize: 19,
+      serverConfigSnapshot: { allowedModels: ["remote-secret"] },
+      realtimeConfig: { apiKey: "remote-secret" },
+      modelConfig: { apiKey: "remote-secret" },
+      _hasHydrated: false,
+    },
+  };
+  const client = {
+    get: jest.fn(async () => JSON.stringify(incoming)),
+    set: jest.fn(async (_key: string, _value: string) => undefined),
+  };
+  (createSyncClient as jest.Mock).mockReturnValue(client);
+  await useSyncStore.getState().sync();
+  const payload = client.set.mock.calls[0][1];
+  expect(payload).not.toContain("-secret");
+  expect(JSON.parse(payload)).not.toHaveProperty(StoreKey.Access);
+  expect(JSON.parse(payload)[StoreKey.Config]).not.toHaveProperty(
+    "serverConfigSnapshot",
+  );
+  expect(useAccessStore.getState()).toMatchObject({
+    accessCode: "local-secret",
+    validatedAccessCode: "local-secret",
+    needCode: true,
+    openaiApiKey: "client-secret",
+  });
+  expect(useAppConfig.getState()).toMatchObject({
+    fontSize: 19,
+    realtimeConfig: { apiKey: "realtime-secret" },
+  });
+  expect(useAppConfig.getState().serverConfigSnapshot).toBeUndefined();
+});
+
+test("rejects malformed backups before upload and leaves the last sync time unchanged on write failure", async () => {
+  const client = {
+    get: jest.fn().mockResolvedValueOnce("{}").mockResolvedValueOnce(""),
+    set: jest.fn().mockRejectedValue(new Error("denied")),
+  };
+  (createSyncClient as jest.Mock).mockReturnValue(client);
+  useSyncStore.setState({ lastSyncTime: 12 });
+  const errors = jest.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await expect(useSyncStore.getState().sync()).rejects.toThrow();
+    expect(client.set).not.toHaveBeenCalled();
+    await expect(useSyncStore.getState().sync()).rejects.toThrow();
+    expect(client.set).toHaveBeenCalledTimes(1);
+    expect(useSyncStore.getState().lastSyncTime).toBe(12);
+  } finally {
+    errors.mockRestore();
+  }
+});
+
+test("only this device's existing tool selections survive an import", () => {
+  const local = useChatStore.getState().ensureCurrentSessionSaved();
+  local.mask.plugin = ["local"];
+  const imported = {
+    ...local,
+    id: "imported",
+    messages: [createMessage({ content: "question" })],
+    mask: { ...local.mask, plugin: ["remote"] },
+  };
+  const remote = withChats({ ...imported, id: local.id }, imported);
+  remote[StoreKey.Mask].masks = { imported: imported.mask };
+  const merged = mergeAppState(withChats(local), remote);
+  expect(
+    merged[StoreKey.Chat].sessions.find((s) => s.id === local.id)?.mask.plugin,
+  ).toEqual(["local"]);
+  expect(
+    merged[StoreKey.Chat].sessions.find((s) => s.id === "imported")?.mask
+      .plugin,
+  ).toEqual([]);
+  expect(merged[StoreKey.Mask].masks.imported.plugin).toEqual([]);
+});
+
+test("image selection is validated against the merged context boundary, never an unrelated last image", () => {
+  const base = useChatStore.getState().ensureCurrentSessionSaved();
+  const image = createMessage({
+    id: "base",
+    model: "gpt-image-2",
+    role: "assistant",
+    content: [{ type: "image_url", image_url: { url: "/api/cache/test.png" } }],
+  });
+  const source = {
+    ...base,
+    messages: [image, { ...image, id: "later" }],
+    imageCreation: { taskId: image.id, activeVersionId: image.id },
+  };
+  const restored = mergeAppState(withChats(), withChats(source));
+  expect(
+    restored[StoreKey.Chat].sessions[0].imageCreation?.activeVersionId,
+  ).toBe(image.id);
+  const afterClear = {
+    ...source,
+    clearContextIndex: 1,
+    contextBoundaryVersion: 50,
+  };
+  const merged = mergeAppState(restored, withChats(afterClear));
+  expect(merged[StoreKey.Chat].sessions[0].imageCreation).toEqual({
+    taskId: image.id,
+  });
+  const stale = mergeAppState(withChats(), withChats(afterClear));
+  expect(stale[StoreKey.Chat].sessions[0].imageCreation).toEqual({
+    taskId: image.id,
+  });
+});
+
+test.each([false, true])(
+  "image completion attaches to the reconciled session (has previous image: %s)",
+  async (existing) => {
+    const config = buildPublicAppConfig();
+    const model = "gpt-image-2.5-flare";
+    const deployment = {
+      ...config,
+      allowedModels: [model + "@OpenAI"],
+      defaults: {
+        ...config.defaults,
+        model,
+        providerName: "OpenAI",
+        historyMessageCount: 4,
+      },
+      forced: { ...config.forced, model, providerName: "OpenAI" },
+      lockedFields: ["model", "providerName"],
+    };
+    applyPublicAppConfig(deployment);
+    useAppConfig.setState({ enableAutoGenerateTitle: true });
+    const store = useChatStore.getState();
+    const original = store.ensureCurrentSessionSaved();
+    const finish = (options: ChatOptions, id: string) =>
+      Reflect.apply(options.onFinish, undefined, [
+        [{ type: "image_url", image_url: { url: id } }],
+        {},
+      ]);
+    if (existing) {
+      await store.onUserInput("V1");
+      finish(chat.mock.calls[0][0], "original-v1");
+    }
+    await store.onUserInput("V2");
+    const editing = chat.mock.calls.at(-1)![0];
+    expect(editing.imageRequest?.images).toEqual(
+      existing ? ["original-v1"] : [],
+    );
+    setLocalAppState(getLocalAppState());
+    const live = store.currentSession();
+    expect(live).not.toBe(original);
+    expect(live.messages.at(-1)).toBe(original.messages.at(-1));
+    expect(editing.imageRequest?.isCurrent?.()).toBe(true);
+    finish(editing, "original-v2");
+    expect(live.imageCreation?.activeVersionId).toBe(live.messages.at(-1)?.id);
+    expect(live.topic).toBe(existing ? "V1" : "V2");
+    await store.onUserInput("V3");
+    expect(chat.mock.calls.at(-1)![0].imageRequest?.images).toEqual([
+      "original-v2",
+    ]);
+  },
+);
+
+function toolSnapshot(
+  stage: "placeholder" | "unknown" | "result" | "complete",
+) {
+  const session = useChatStore.getState().ensureCurrentSessionSaved();
+  const unknown = JSON.stringify({
+    error: { type: "tool_outcome_unknown", message: "pending" },
+  });
+  const called = stage !== "placeholder";
+  const completed = stage === "complete";
+  return withChats({
+    ...session,
+    messages: [
+      createMessage({
+        id: "request",
+        role: "user",
+        content: "save the note",
+        toolRetryBlocked: called,
+      }),
+      createMessage({
+        id: "reply",
+        replyTo: "request",
+        role: "assistant",
+        streaming: !completed,
+        model: "gpt-6-luna",
+        content: completed ? "Done" : "",
+        openaiResponsesRecoveryPending: called && !completed,
+        openaiResponsesOutput: called
+          ? [
+              {
+                type: "function_call",
+                id: "call",
+                call_id: "write",
+                name: "save",
+                arguments: "{}",
+              },
+              {
+                type: "function_call_output",
+                call_id: "write",
+                output: stage === "unknown" ? unknown : "saved once",
+              },
+            ]
+          : undefined,
+      }),
+    ],
+  });
+}
+
+test.each(["placeholder", "unknown"] as const)(
+  "a second device upgrades the %s after reload, including live state and the next upload",
+  (stage) => {
+    const stale = toolSnapshot(stage);
+    const fresh = toolSnapshot("result");
+    setLocalAppState(stale);
+    expect(useChatStore.getState().currentSession().messages[1].isError).toBe(
+      true,
+    );
+    const merged = mergeAppState(
+      getLocalAppState(),
+      parseBackup(serializeBackup(fresh)),
+    );
+    setLocalAppState(merged);
+    for (const state of [merged, getLocalAppState()]) {
+      const messages = state[StoreKey.Chat].sessions[0].messages;
+      expect(messages[0].toolRetryBlocked).toBe(true);
+      expect(isToolRetryBlocked(messages, 0)).toBe(true);
+      expect(messages[1].openaiResponsesRecoveryPending).toBe(true);
+      expect(serializeBackup(state)).toContain("saved once");
+    }
+    const reverse = mergeAppState(
+      getLocalAppState(),
+      parseBackup(serializeBackup(stale)),
+    );
+    setLocalAppState(reverse);
+    expect(serializeBackup(reverse)).toContain("saved once");
+    expect(serializeBackup(getLocalAppState())).toContain("saved once");
+    expect(
+      useChatStore.getState().currentSession().messages[0].toolRetryBlocked,
+    ).toBe(true);
+  },
+);
+
+test("completion wins over a stale recovery checkpoint in either direction", () => {
+  setLocalAppState(toolSnapshot("result"));
+  setLocalAppState(mergeAppState(getLocalAppState(), toolSnapshot("complete")));
+  setLocalAppState(mergeAppState(getLocalAppState(), toolSnapshot("unknown")));
+  expect(
+    useChatStore.getState().currentSession().messages[0].isError,
+  ).toBeFalsy();
+  expect(useChatStore.getState().currentSession().messages[1]).toMatchObject({
+    content: "Done",
+    streaming: false,
+    openaiResponsesRecoveryPending: false,
+  });
+  expect(serializeBackup(getLocalAppState())).toContain("saved once");
+});
+
+test("keep a locally owned response object during sync without removing retry protection", () => {
+  const source = toolSnapshot("placeholder");
+  const id = source[StoreKey.Chat].sessions[0].id;
+  ChatControllerPool.addController(id, "reply", new AbortController());
+  setLocalAppState(source);
+  const local = useChatStore.getState().currentSession().messages[1];
+  const merged = mergeAppState(getLocalAppState(), toolSnapshot("result"));
+  setLocalAppState(merged);
+  expect(serializeBackup(merged)).toContain("saved once");
+  const messages = useChatStore.getState().currentSession().messages;
+  expect(messages[1]).toBe(local);
+  expect(messages[1].streaming).toBe(true);
+  expect(isToolRetryBlocked(messages, 0)).toBe(true);
+});

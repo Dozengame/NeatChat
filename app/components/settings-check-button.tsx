@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, useEffect, useRef } from "react";
 import CloudFailIcon from "../icons/cloud-fail.svg";
 import CloudSuccessIcon from "../icons/cloud-success.svg";
 import ConnectionIcon from "../icons/connection.svg";
@@ -18,32 +18,51 @@ export function CheckButton() {
     "none" | "checking" | "success" | "failed"
   >("none");
 
+  const revision = useRef(0);
+  useEffect(() => {
+    revision.current++;
+    setCheckState("none");
+  }, [syncStore.lastUpdateTime]);
   async function check() {
+    const id = ++revision.current;
     setCheckState("checking");
-    const valid = await syncStore.check();
-    setCheckState(valid ? "success" : "failed");
+    try {
+      const valid = await syncStore.check();
+      if (revision.current === id) setCheckState(valid ? "success" : "failed");
+    } catch {
+      if (revision.current === id) setCheckState("failed");
+    }
   }
 
   if (!couldCheck) return null;
 
   return (
-    <IconButton
-      text={Locale.Settings.Sync.Config.Modal.Check}
-      bordered
-      onClick={check}
-      icon={
-        checkState === "none" ? (
-          <ConnectionIcon />
-        ) : checkState === "checking" ? (
-          <LoadingIcon />
-        ) : checkState === "success" ? (
-          <CloudSuccessIcon />
-        ) : checkState === "failed" ? (
-          <CloudFailIcon />
-        ) : (
-          <ConnectionIcon />
-        )
-      }
-    ></IconButton>
+    <>
+      <IconButton
+        text={Locale.Settings.Sync.Config.Modal.Check}
+        bordered
+        onClick={check}
+        disabled={checkState === "checking"}
+        icon={
+          checkState === "none" ? (
+            <ConnectionIcon />
+          ) : checkState === "checking" ? (
+            <LoadingIcon />
+          ) : checkState === "success" ? (
+            <CloudSuccessIcon />
+          ) : checkState === "failed" ? (
+            <CloudFailIcon />
+          ) : (
+            <ConnectionIcon />
+          )
+        }
+      />
+      {checkState === "success" && (
+        <span role="status">{Locale.Settings.Sync.Checked}</span>
+      )}
+      {checkState === "failed" && (
+        <span role="alert">{Locale.Settings.Sync.CheckFailed}</span>
+      )}
+    </>
   );
 }

@@ -7,7 +7,17 @@ const localStorage = safeLocalStorage();
 class IndexedDBStorage implements StateStorage {
   constructor(private readonly validateHydration = true) {}
 
+  // Only failed writes use this key. Unlike a legacy localStorage snapshot,
+  // it supersedes IndexedDB until the next successful write to that database.
+  private pendingKey(name: string) {
+    return name + ":pending-indexeddb";
+  }
+
   public async getItem(name: string): Promise<string | null> {
+    if (!this.validateHydration) {
+      const pending = localStorage.getItem(this.pendingKey(name));
+      if (pending !== null) return pending;
+    }
     try {
       const value = (await get(name)) || localStorage.getItem(name);
       return value;
@@ -25,10 +35,15 @@ class IndexedDBStorage implements StateStorage {
         }
       }
       await set(name, value);
-      localStorage.removeItem(name);
     } catch (error) {
-      localStorage.setItem(name, value);
+      const key = this.validateHydration ? name : this.pendingKey(name);
+      localStorage.setItem(key, value);
+      if (!this.validateHydration && localStorage.getItem(key) !== value)
+        throw error;
+      return;
     }
+    if (!this.validateHydration) localStorage.removeItem(this.pendingKey(name));
+    localStorage.removeItem(name);
   }
 
   public async removeItem(name: string): Promise<void> {
@@ -37,6 +52,7 @@ class IndexedDBStorage implements StateStorage {
     } catch (error) {
       // The local fallback is authoritative while IndexedDB is unavailable.
     }
+    if (!this.validateHydration) localStorage.removeItem(this.pendingKey(name));
     localStorage.removeItem(name);
   }
 

@@ -1,0 +1,28 @@
+.hint,
+.notice {
+  font-size: 14px;
+  color: var(--black-50);
+  margin: 0 auto;
+  padding: 12px 16px;
+  max-width: 38em;
+  text-align: center;
+  line-height: 1.5;
+}
+
+.hint {
+  align-self: end;
+
+  + button {
+    align-self: start;
+  }
+}
+
+.notice button {
+  cursor: pointer;
+  margin-inline-start: 8px;
+  background: var(--surface);
+  color: var(--primary);
+  border: var(--border-in-light);
+  border-radius: 8px;
+  padding: 8px;
+}

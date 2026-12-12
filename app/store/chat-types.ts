@@ -17,6 +17,12 @@ export type ChatMessageTool = {
 
 export type ChatMessage = RequestMessage & {
   date: string;
+  imageVersion?: import("../utils/image-creation").ImageVersion;
+  retryOf?: string;
+  replyTo?: string;
+  // Stays with the originating request if its tool reply is later removed.
+  toolRetryBlocked?: boolean;
+  imageIssue?: "clarify" | "review" | "optimize" | "failed" | "cancelled";
   streaming?: boolean;
   isError?: boolean;
   id: string;

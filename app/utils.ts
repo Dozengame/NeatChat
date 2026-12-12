@@ -4,7 +4,7 @@ import { RequestMessage } from "./client/types";
 // import { fetch as tauriFetch, ResponseType } from "@tauri-apps/api/http";
 import { fetch as tauriStreamFetch } from "./utils/stream";
 import { ServiceProvider } from "./constant";
-import { isOpenAIImageGenerationModel } from "./utils/openai-image";
+import { isGptImageGenerationModel } from "./utils/openai-image";
 import { isGpt6Model } from "./utils/openai-responses";
 export { safeLocalStorage } from "./utils/storage";
 export {
@@ -76,41 +76,52 @@ export async function downloadAs(text: string, filename: string) {
       ],
     });
 
-    if (result !== null) {
-      try {
-        await window.__TAURI__.fs.writeTextFile(result, text);
-        showToast(Locale.Download.Success);
-      } catch (error) {
-        showToast(Locale.Download.Failed);
-      }
-    } else {
+    if (result === null) return false;
+    try {
+      await window.__TAURI__.fs.writeTextFile(result, text);
+      showToast(Locale.Download.Success);
+    } catch {
       showToast(Locale.Download.Failed);
+      return false;
     }
   } else {
     const element = document.createElement("a");
-    element.setAttribute(
-      "href",
-      "data:text/plain;charset=utf-8," + encodeURIComponent(text),
+    // JSON backups may contain original images too large for a data URI.
+    const url = URL.createObjectURL(
+      new Blob([text], {
+        type: filename.endsWith(".json")
+          ? "application/json"
+          : "text/plain;charset=utf-8",
+      }),
     );
+    element.href = url;
     element.setAttribute("download", filename);
 
     element.style.display = "none";
     document.body.appendChild(element);
 
-    element.click();
-
-    document.body.removeChild(element);
+    try {
+      element.click();
+    } finally {
+      element.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    }
   }
+  return true;
 }
 
-export function readFromFile() {
-  return new Promise<string>((res, rej) => {
+export function readFromFile(): Promise<string>;
+export function readFromFile(allowCancel: true): Promise<string | undefined>;
+export function readFromFile(allowCancel = false) {
+  return new Promise<string | undefined>((res, rej) => {
     const fileInput = document.createElement("input");
     fileInput.type = "file";
     fileInput.accept = "application/json";
+    if (allowCancel) fileInput.oncancel = () => res(undefined);
 
     fileInput.onchange = (event: any) => {
       const file = event.target.files[0];
+      if (!file && allowCancel) return res(undefined);
       const fileReader = new FileReader();
       fileReader.onload = (e: any) => {
         res(e.target.result);
@@ -291,7 +302,7 @@ export function isVisionModel(model: string) {
       modelLower.includes(keyword.toLowerCase()),
     ) ||
       isGpt4Turbo ||
-      isOpenAIImageGenerationModel(modelLower))
+      isGptImageGenerationModel(modelLower))
   );
 }
 

@@ -6,6 +6,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { createRef } from "react";
+import Locale from "../app/locales";
 import {
   HTMLPreview,
   type HTMLPreviewHander,
@@ -317,4 +318,34 @@ describe("HTMLPreview accessibility and message boundary", () => {
     const secondFrame = screen.getByTitle(/^HTML preview /);
     expect(secondFrame.getAttribute("srcdoc")).not.toBe(firstSrcDoc);
   });
+});
+
+test("preview surfaces a frame error, reloads only on demand, and discards stale errors", () => {
+  render(<HTMLPreview code="<main>Test</main>" />);
+  expect(screen.getByText(Locale.Markdown.PreviewHint)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Run preview" }));
+  expect(screen.getByRole("status")).toHaveTextContent(
+    Locale.Markdown.PreviewLoading,
+  );
+  const frame = screen.getByTitle(/^HTML preview /) as HTMLIFrameElement;
+  const id = frame.srcdoc.match(/id: '([^']+)'/)?.[1];
+  const source = frame.contentWindow;
+  const fail = () =>
+    window.dispatchEvent(
+      new MessageEvent("message", { source, data: { id, error: true } }),
+    );
+  act(() => {
+    fail();
+  });
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    Locale.Markdown.PreviewError,
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: Locale.Export.Artifacts.ReloadTitle }),
+  );
+  act(() => {
+    fail();
+  });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByTitle(/^HTML preview /)).not.toBe(frame);
 });

@@ -4,7 +4,7 @@
 
 import React from "react";
 import { showToast, showModal } from "../components/ui-lib-actions";
-import Locale from "../locales";
+import Locale, { getLang } from "../locales";
 
 const AttachmentReader = Locale.Chat.Attachments.Reader;
 
@@ -94,6 +94,7 @@ export interface FileInfo {
   size: number;
   content: string;
   originalFile: File;
+  truncated?: boolean;
 }
 
 export function getAttachmentFileTypeLabel(
@@ -113,6 +114,9 @@ export function getAttachmentFileTypeLabel(
 }
 
 const MAX_ATTACHMENT_TEXT_LENGTH = 100000;
+const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+const ATTACHMENT_CAPACITY = { images: 3, files: 5 };
+type AttachmentLimits = typeof ATTACHMENT_CAPACITY;
 
 const SAFE_ATTACHMENT_EXTENSIONS = new Set([
   "txt",
@@ -235,11 +239,34 @@ export function extractClipboardImageUrls(clipboardData: DataTransfer) {
   const seen = new Set<string>();
   const addImageUrl = (url?: string | null) => {
     const normalized = url?.trim();
-    if (!isPasteableImageUrl(normalized) || seen.has(normalized!)) {
+    if (
+      !normalized ||
+      !isPasteableImageUrl(normalized) ||
+      seen.has(normalized)
+    ) {
       return;
     }
-    seen.add(normalized!);
-    imageUrls.push(normalized!);
+    if (/^data:/i.test(normalized)) {
+      const encodedLength = normalized.length - normalized.indexOf(",") - 1;
+      const padding = normalized.endsWith("==")
+        ? 2
+        : normalized.endsWith("=")
+        ? 1
+        : 0;
+      if (
+        Math.floor((encodedLength * 3) / 4) - padding >
+        MAX_ATTACHMENT_BYTES
+      ) {
+        showToast(
+          Locale.Chat.Attachments.FileTooLarge(
+            Locale.Chat.ChatToolMenu.UploadImage,
+          ),
+        );
+        return;
+      }
+    }
+    seen.add(normalized);
+    imageUrls.push(normalized);
   };
 
   const html = clipboardData.getData("text/html");
@@ -354,7 +381,7 @@ async function readWordFile(file: File): Promise<string> {
         const arrayBuffer = e.target?.result as ArrayBuffer;
 
         // 检查文件扩展名
-        if (file.name.endsWith(".doc")) {
+        if (hasFileExtension(file, ["doc"])) {
           showLegacyDocumentModal({
             name: AttachmentReader.Word.Name,
             extension: ".doc",
@@ -397,12 +424,18 @@ async function readWordFile(file: File): Promise<string> {
               );
             } else {
               // 如果提取的文本太少，可能是二进制格式无法正确读取
-              resolve(AttachmentReader.Legacy.CannotFullyRead(".doc", ".docx"));
+              reject(
+                new Error(
+                  AttachmentReader.Legacy.CannotFullyRead(".doc", ".docx"),
+                ),
+              );
             }
             return;
           } catch (docError) {
-            // 如果二进制读取失败，返回友好提示
-            resolve(AttachmentReader.Legacy.CannotRead(".doc", ".docx"));
+            // Failed extraction is never a sendable attachment.
+            reject(
+              new Error(AttachmentReader.Legacy.CannotRead(".doc", ".docx")),
+            );
             return;
           }
         }
@@ -440,7 +473,7 @@ async function readPowerPointFile(file: File): Promise<string> {
         const arrayBuffer = e.target?.result as ArrayBuffer;
 
         // 检查文件扩展名
-        if (file.name.endsWith(".ppt")) {
+        if (hasFileExtension(file, ["ppt"])) {
           showLegacyDocumentModal({
             name: AttachmentReader.PowerPoint.Name,
             extension: ".ppt",
@@ -478,17 +511,23 @@ async function readPowerPointFile(file: File): Promise<string> {
                   `\n\n${AttachmentReader.Legacy.Warning(".ppt", ".pptx")}`,
               );
             } else {
-              resolve(AttachmentReader.Legacy.CannotFullyRead(".ppt", ".pptx"));
+              reject(
+                new Error(
+                  AttachmentReader.Legacy.CannotFullyRead(".ppt", ".pptx"),
+                ),
+              );
             }
             return;
           } catch (pptError) {
-            resolve(AttachmentReader.Legacy.CannotRead(".ppt", ".pptx"));
+            reject(
+              new Error(AttachmentReader.Legacy.CannotRead(".ppt", ".pptx")),
+            );
             return;
           }
         }
 
         // 处理 .pptx 文件
-        if (file.name.endsWith(".pptx")) {
+        if (hasFileExtension(file, ["pptx"])) {
           try {
             // 使用 JSZip 解压 .pptx 文件
             const JSZip = (await import("jszip")).default;
@@ -543,12 +582,12 @@ async function readPowerPointFile(file: File): Promise<string> {
                 ),
               );
             } else {
-              resolve(AttachmentReader.PowerPoint.ExtractionFailed);
+              reject(new Error(AttachmentReader.PowerPoint.ExtractionFailed));
             }
             return;
           } catch (pptxError) {
             console.error("解析 PPTX 失败:", pptxError);
-            resolve(AttachmentReader.PowerPoint.ParseFailed);
+            reject(new Error(AttachmentReader.PowerPoint.ParseFailed));
             return;
           }
         }
@@ -594,7 +633,10 @@ export async function mapWithConcurrencyLimit<T, R>(
   return results;
 }
 
-async function readPdfFile(file: File): Promise<string> {
+async function readPdfFile(
+  file: File,
+  markPartial: () => void,
+): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = async (e) => {
@@ -630,19 +672,14 @@ async function readPdfFile(file: File): Promise<string> {
             // 提取文本内容
             let textContent = copy.Content(pdf.numPages);
             let hasContent = false;
-            let emptyPageCount = 0;
-
-            // 为大型文件设置页面限制
-            const isLargeFile = file.size > 50 * 1024 * 1024; // 50MB
-            const maxPagesToProcess = isLargeFile ? 30 : pdf.numPages;
 
             const pageNumbers = Array.from(
-              { length: Math.min(maxPagesToProcess, pdf.numPages) },
+              { length: pdf.numPages },
               (_, index) => index + 1,
             );
             const pageResults = await mapWithConcurrencyLimit(
               pageNumbers,
-              4,
+              2,
               async (i) => {
                 let pageText = "";
                 let isEmpty = false;
@@ -681,14 +718,15 @@ async function readPdfFile(file: File): Promise<string> {
                   pageResult.text !== copy.UnreadablePage
                 ) {
                   hasContent = true;
-                } else if (pageResult.isEmpty) {
-                  emptyPageCount++;
+                } else {
+                  markPartial();
                 }
                 textContent += copy.Page(
                   pageResult.pageNumber,
                   pageResult.text,
                 );
               } catch (pageError) {
+                markPartial();
                 textContent += copy.Page(
                   pageResult.pageNumber,
                   copy.UnreadablePage,
@@ -696,16 +734,8 @@ async function readPdfFile(file: File): Promise<string> {
               }
             }
 
-            // 如果处理的页面数少于总页数
-            if (maxPagesToProcess < pdf.numPages) {
-              textContent += copy.Truncated(maxPagesToProcess, pdf.numPages);
-            }
-
             // 检查是否所有页面都是空的
-            if (
-              !hasContent ||
-              emptyPageCount === Math.min(maxPagesToProcess, pdf.numPages)
-            ) {
+            if (!hasContent) {
               // 显示弹窗提醒
               showModal({
                 title: copy.LimitedTitle,
@@ -731,13 +761,7 @@ async function readPdfFile(file: File): Promise<string> {
                 ),
               });
 
-              resolve(
-                copy.LimitedContent(
-                  file.name,
-                  (file.size / (1024 * 1024)).toFixed(2),
-                  pdf.numPages,
-                ),
-              );
+              reject(new Error(copy.LimitedDescription));
               return;
             }
 
@@ -780,7 +804,7 @@ async function readPdfFile(file: File): Promise<string> {
             ),
           });
 
-          resolve(AttachmentReader.Pdf.ParseFailedContent);
+          reject(new Error(AttachmentReader.Pdf.ParseFailedContent));
         }
       } catch (error: any) {
         reject(error);
@@ -796,7 +820,10 @@ async function readPdfFile(file: File): Promise<string> {
  * @param file 要读取的 ZIP 文件
  * @returns 文件内容的 Promise
  */
-async function readZipFile(file: File): Promise<string> {
+async function readZipFile(
+  file: File,
+  markPartial: () => void,
+): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = async (e) => {
@@ -810,22 +837,23 @@ async function readZipFile(file: File): Promise<string> {
           const zipContent = await zip.loadAsync(arrayBuffer);
 
           // 提取文件列表和内容
-          let fileContents: string[] = [];
+          const fileContents: string[] = [];
           let fileCount = 0;
           let processedCount = 0;
           let textFileCount = 0;
 
           // 计算文件总数
-          zipContent.forEach(() => {
-            fileCount++;
+          zipContent.forEach((_, entry) => {
+            if (!entry.dir) fileCount++;
           });
 
           // 设置最大处理文件数
           const maxFilesToProcess = 50;
           const isLargeZip = fileCount > maxFilesToProcess;
+          if (isLargeZip) markPartial();
 
           // 处理每个文件
-          const filePromises: Promise<void>[] = [];
+          const jobs: Array<() => Promise<void>> = [];
 
           zipContent.forEach((path, zipEntry) => {
             // 跳过目录
@@ -833,9 +861,8 @@ async function readZipFile(file: File): Promise<string> {
 
             // 限制处理文件数量
             if (processedCount >= maxFilesToProcess) return;
-            processedCount++;
-
-            const filePromise = (async () => {
+            const position = processedCount++;
+            jobs.push(async () => {
               try {
                 // 获取文件扩展名
                 const ext = path.split(".").pop()?.toLowerCase();
@@ -907,9 +934,11 @@ async function readZipFile(file: File): Promise<string> {
                 if (ext && textExtensions.includes(ext)) {
                   // 读取文本文件内容
                   const content = await zipEntry.async("string");
+                  if (!content.trim()) return;
 
                   // 限制每个文件的内容长度
                   const maxContentLength = 10000;
+                  if (content.length > maxContentLength) markPartial();
                   const truncatedContent =
                     content.length > maxContentLength
                       ? content.substring(0, maxContentLength) +
@@ -918,30 +947,21 @@ async function readZipFile(file: File): Promise<string> {
                         )}`
                       : content;
 
-                  fileContents.push(
-                    `=== ${path} ===\n\n${truncatedContent}\n\n`,
-                  );
+                  fileContents[
+                    position
+                  ] = `=== ${path} ===\n\n${truncatedContent}\n\n`;
                   textFileCount++;
                 } else {
-                  // 使用 JSZip 的 API
-                  const metadata = await zipEntry.async("uint8array");
-                  fileContents.push(
-                    `=== ${path} ===\n${AttachmentReader.Zip.BinaryFile(
-                      metadata.length,
-                    )}\n\n`,
-                  );
+                  // Binary members are not part of the message. Avoid decoding them for a size label.
+                  markPartial();
                 }
               } catch (fileError) {
-                fileContents.push(
-                  `=== ${path} ===\n${AttachmentReader.Zip.UnreadableFile}\n\n`,
-                );
+                markPartial();
               }
-            })();
-
-            filePromises.push(filePromise);
+            });
           });
 
-          await Promise.all(filePromises);
+          await mapWithConcurrencyLimit(jobs, 2, (job) => job());
 
           // 构建结果
           let result = AttachmentReader.Zip.Content(file.name);
@@ -985,6 +1005,8 @@ async function readZipFile(file: File): Promise<string> {
                 ),
               ),
             });
+            reject(new Error(AttachmentReader.Zip.NoReadableText));
+            return;
           }
 
           resolve(result);
@@ -1017,7 +1039,7 @@ async function readZipFile(file: File): Promise<string> {
             ),
           });
 
-          resolve(AttachmentReader.Zip.ParseFailedContent);
+          reject(new Error(AttachmentReader.Zip.ParseFailedContent));
         }
       } catch (error: any) {
         reject(error);
@@ -1041,7 +1063,7 @@ async function readExcelFile(file: File): Promise<string> {
         const arrayBuffer = e.target?.result as ArrayBuffer;
 
         // 检查文件扩展名
-        if (file.name.endsWith(".xls")) {
+        if (hasFileExtension(file, ["xls"])) {
           showLegacyDocumentModal({
             name: AttachmentReader.Excel.Name,
             extension: ".xls",
@@ -1065,6 +1087,7 @@ async function readExcelFile(file: File): Promise<string> {
 
           // 获取所有工作表名称
           const sheetNames = workbook.SheetNames;
+          let hasCells = false;
           result += AttachmentReader.Excel.SheetCount(sheetNames.length);
 
           // 遍历每个工作表
@@ -1089,7 +1112,8 @@ async function readExcelFile(file: File): Promise<string> {
             for (const row of jsonData) {
               if (Array.isArray(row)) {
                 for (let j = 0; j < row.length; j++) {
-                  const cellValue = String(row[j] || "");
+                  const cellValue = String(row[j] ?? "");
+                  if (cellValue.trim()) hasCells = true;
                   columnWidths[j] = Math.max(
                     columnWidths[j] || 0,
                     cellValue.length,
@@ -1108,14 +1132,9 @@ async function readExcelFile(file: File): Promise<string> {
               if (Array.isArray(row)) {
                 let rowText = "";
                 for (let j = 0; j < row.length; j++) {
-                  const cellValue = String(row[j] || "");
-                  // 截断过长的单元格内容
-                  const truncatedValue =
-                    cellValue.length > columnWidths[j]
-                      ? cellValue.substring(0, columnWidths[j] - 3) + "..."
-                      : cellValue;
+                  const cellValue = String(row[j] ?? "");
                   // 填充空格使列对齐
-                  rowText += truncatedValue.padEnd(columnWidths[j] + 2);
+                  rowText += cellValue.padEnd(columnWidths[j] + 2);
                 }
                 result += rowText.trim() + "\n";
               }
@@ -1124,6 +1143,10 @@ async function readExcelFile(file: File): Promise<string> {
             result += "\n";
           }
 
+          if (!hasCells) {
+            reject(new Error(AttachmentReader.Excel.EmptySheet));
+            return;
+          }
           resolve(result);
         } catch (excelError: any) {
           console.error("解析 Excel 失败:", excelError);
@@ -1154,7 +1177,7 @@ async function readExcelFile(file: File): Promise<string> {
             ),
           });
 
-          resolve(AttachmentReader.Excel.ParseFailedContent);
+          reject(new Error(AttachmentReader.Excel.ParseFailedContent));
         }
       } catch (error: any) {
         reject(error);
@@ -1180,7 +1203,6 @@ function isHeicImage(file: File) {
   );
 }
 
-// 从chat.tsx移动过来的上传图片函数
 async function uploadImage(file: File): Promise<string> {
   let imageBlob: Blob = file;
 
@@ -1191,65 +1213,53 @@ async function uploadImage(file: File): Promise<string> {
     imageBlob = Array.isArray(converted) ? converted[0] : converted;
   }
 
+  const extension = getFileExtension(file.name);
+  const inferredType =
+    extension === "jpg" || extension === "jpeg"
+      ? "image/jpeg"
+      : extension === "webp"
+      ? "image/webp"
+      : extension === "png"
+      ? "image/png"
+      : "";
+  if (!imageBlob.type.startsWith("image/") && inferredType) {
+    imageBlob = imageBlob.slice(0, imageBlob.size, inferredType);
+  }
+
+  // Validate decoding, then retain the original bytes for image editing.
+  // Only formats outside PNG/JPEG/WebP require a canvas conversion.
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = (e) => {
-      const img = new Image();
-      img.onload = () => {
-        // 获取图片尺寸
-        const width = img.width;
-        const height = img.height;
-
-        // 创建canvas来处理图片
-        const canvas = document.createElement("canvas");
-        const MAX_WIDTH = 1920;
-        const MAX_HEIGHT = 1080;
-
-        // 计算缩放比例
-        let targetWidth = width;
-        let targetHeight = height;
-        if (width > MAX_WIDTH) {
-          targetWidth = MAX_WIDTH;
-          targetHeight = (height * MAX_WIDTH) / width;
+    const fail = () => reject(new Error(AttachmentReader.ImageLoadFailed));
+    reader.onload = () => {
+      const image = new Image();
+      const dataUrl = String(reader.result);
+      image.onload = () => {
+        if (/^data:image\/(png|jpeg|webp);base64,/i.test(dataUrl)) {
+          resolve(dataUrl);
+          return;
         }
-        if (targetHeight > MAX_HEIGHT) {
-          targetHeight = MAX_HEIGHT;
-          targetWidth = (targetWidth * MAX_HEIGHT) / targetHeight;
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = image.naturalWidth;
+          canvas.height = image.naturalHeight;
+          const context = canvas.getContext("2d");
+          if (!context) return fail();
+          context.drawImage(image, 0, 0);
+          const converted = canvas.toDataURL("image/png");
+          if (converted === "data:,") return fail();
+          resolve(converted);
+        } catch {
+          fail();
         }
-
-        canvas.width = targetWidth;
-        canvas.height = targetHeight;
-
-        // 绘制图片
-        const ctx = canvas.getContext("2d");
-        ctx?.drawImage(img, 0, 0, targetWidth, targetHeight);
-
-        // 转换为dataURL
-        const dataUrl = canvas.toDataURL(
-          imageBlob.type || file.type || "image/png",
-        );
-        resolve(dataUrl);
       };
-      img.onerror = () => {
-        reject(new Error(AttachmentReader.ImageLoadFailed));
-      };
-      img.src = e.target?.result as string;
+      image.onerror = fail;
+      image.src = dataUrl;
     };
-    reader.onerror = (e) => {
-      reject(e);
-    };
+    reader.onerror = fail;
+    reader.onabort = fail;
     reader.readAsDataURL(imageBlob);
   });
-}
-
-// 从chat.tsx移动过来的远程上传图片函数
-async function uploadImageRemote(file: File): Promise<string> {
-  try {
-    return await uploadImage(file);
-  } catch (error) {
-    console.error("上传图片失败:", error);
-    throw error;
-  }
 }
 
 function getFileExtension(fileName: string) {
@@ -1439,9 +1449,16 @@ function truncateAttachmentText(text: string) {
 }
 
 export async function readAttachmentFile(file: File): Promise<FileInfo> {
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    throw new Error(Locale.Chat.Attachments.FileTooLarge(file.name));
+  }
   const lowerName = file.name.toLowerCase();
   const type = file.type.toLowerCase();
   let text = "";
+  let partial = false;
+  const markPartial = () => {
+    partial = true;
+  };
 
   if (isSvgFile(file)) {
     text = await readFileAsText(file);
@@ -1454,9 +1471,9 @@ export async function readAttachmentFile(file: File): Promise<FileInfo> {
   ) {
     text = await readPowerPointFile(file);
   } else if (hasFileExtension(file, ["pdf"]) || type.includes("pdf")) {
-    text = await readPdfFile(file);
+    text = await readPdfFile(file, markPartial);
   } else if (hasFileExtension(file, ["zip"]) || type.includes("zip")) {
-    text = await readZipFile(file);
+    text = await readZipFile(file, markPartial);
   } else if (
     hasFileExtension(file, ["xlsx", "xls"]) ||
     type.includes("spreadsheet") ||
@@ -1469,7 +1486,25 @@ export async function readAttachmentFile(file: File): Promise<FileInfo> {
     throw new Error(AttachmentReader.UnsupportedFileType);
   }
 
+  if (!text.trim()) throw new Error(AttachmentReader.NoFilesRead);
+  const truncated = text.length > MAX_ATTACHMENT_TEXT_LENGTH;
+  if (truncated) {
+    showToast(
+      file.name +
+        " · " +
+        Locale.Chat.Attachments.ContentTruncated(MAX_ATTACHMENT_TEXT_LENGTH),
+    );
+  } else if (partial) {
+    showToast(
+      file.name +
+        " · " +
+        (getLang() === "cn"
+          ? "仅提取了部分内容，请在发送前检查。"
+          : "Some content could not be extracted. Review before sending."),
+    );
+  }
   return {
+    ...(truncated || partial ? { truncated: true } : {}),
     name: file.name || AttachmentReader.PastedFileName,
     type: file.type || getFileTypeByExtension(file.name),
     size: file.size,
@@ -1478,38 +1513,61 @@ export async function readAttachmentFile(file: File): Promise<FileInfo> {
   };
 }
 
-export async function processAttachmentFiles(files: File[]) {
-  const processedFiles = await Promise.all(
-    files.map(async (file) => {
-      if (!isSupportedAttachmentFile(file)) {
-        showToast(AttachmentReader.UnsupportedFile(file.name));
-        return null;
-      }
+export async function processAttachmentFiles(
+  files: File[],
+  limits: AttachmentLimits = ATTACHMENT_CAPACITY,
+) {
+  const remaining = {
+    images: Math.min(ATTACHMENT_CAPACITY.images, Math.floor(limits.images)),
+    files: Math.min(ATTACHMENT_CAPACITY.files, Math.floor(limits.files)),
+  };
+  const warnings = new Set<string>();
+  const accepted = files.filter((file) => {
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      warnings.add(Locale.Chat.Attachments.FileTooLarge(file.name));
+      return false;
+    }
+    if (!isSupportedAttachmentFile(file)) {
+      warnings.add(AttachmentReader.UnsupportedFile(file.name));
+      return false;
+    }
+    const slot = isAttachmentImage(file) ? "images" : "files";
+    if (remaining[slot] <= 0) {
+      warnings.add(
+        slot === "images"
+          ? Locale.Chat.Attachments.ImageSlotsFull
+          : Locale.Chat.Attachments.FileSlotsFull,
+      );
+      return false;
+    }
+    remaining[slot]--;
+    return true;
+  });
 
+  const processedFiles = await mapWithConcurrencyLimit(
+    accepted,
+    2,
+    async (file) => {
       try {
         if (isAttachmentImage(file)) {
-          return {
-            type: "image" as const,
-            value: await uploadImageRemote(file),
-          };
+          return { type: "image" as const, value: await uploadImage(file) };
         }
-
-        return {
-          type: "file" as const,
-          value: await readAttachmentFile(file),
-        };
-      } catch (error: any) {
-        console.error(`读取文件 ${file.name} 失败:`, error);
-        showToast(
+        return { type: "file" as const, value: await readAttachmentFile(file) };
+      } catch (error) {
+        warnings.add(
           AttachmentReader.ReadFailed(
             file.name,
-            error.message || AttachmentReader.UnknownError,
+            error instanceof Error
+              ? error.message
+              : AttachmentReader.UnknownError,
           ),
         );
         return null;
       }
-    }),
+    },
   );
+  if (warnings.size)
+    showToast(Locale.Chat.Attachments.JoinMessages(Array.from(warnings)));
 
   const fileInfos: FileInfo[] = [];
   const imageUrls: string[] = [];
@@ -1538,6 +1596,7 @@ export function uploadAttachments(
   onError: (error: any) => void,
   onFinish: () => void,
   kind: AttachmentUploadKind = "all",
+  limits?: AttachmentLimits,
 ): void {
   const fileInput = document.createElement("input");
   fileInput.type = "file";
@@ -1573,8 +1632,10 @@ export function uploadAttachments(
 
     onStart();
     try {
-      const { fileInfos, imageUrls } =
-        await processAttachmentFiles(matchingFiles);
+      const { fileInfos, imageUrls } = await processAttachmentFiles(
+        matchingFiles,
+        limits,
+      );
 
       if (fileInfos.length > 0 || imageUrls.length > 0) {
         onSuccess(fileInfos, imageUrls);

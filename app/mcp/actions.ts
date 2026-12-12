@@ -884,7 +884,17 @@ async function updateMcpConfig(config: McpConfigData): Promise<void> {
   }
 }
 
-// 检查 MCP 是否启用
+// Expose only the navigation state. Each management action still enforces auth.
+export async function getMcpManagementAccess() {
+  if (!getServerSideConfig().enableMcp) return "disabled" as const;
+  try {
+    await auth("manage");
+    return "allowed" as const;
+  } catch {
+    return "denied" as const;
+  }
+}
+
 export async function isMcpEnabled() {
   await auth();
   try {

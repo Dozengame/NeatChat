@@ -140,28 +140,7 @@ async function handle(
     duplex: "half",
   };
 
-  let fetchResult;
-
-  try {
-    fetchResult = await fetch(targetUrl, {
-      ...fetchOptions,
-      cache: "no-store",
-    });
-  } finally {
-    console.log(
-      "[Any Proxy]",
-      targetUrl,
-      {
-        method: method,
-      },
-      {
-        status: fetchResult?.status,
-        statusText: fetchResult?.statusText,
-      },
-    );
-  }
-
-  return fetchResult;
+  return fetch(targetUrl, fetchOptions);
 }
 
 export const PUT = handle;

@@ -88,7 +88,10 @@ function ServerStatusDisplay({ status }: { status: ServerStatusResponse }) {
     return (
       <span className={clsx(styles["server-status"], styles["error"])}>
         {Locale.Mcp.Market.Status.Error}
-        <span className={styles["error-message"]}>: {status.errorMsg}</span>
+        <span className={styles["error-message"]}>
+          {" "}
+          · {Locale.Mcp.Market.Errors.StartFailed}
+        </span>
       </span>
     );
   }
@@ -220,7 +223,7 @@ export function ServerList({
                       target="_blank"
                       rel="noopener noreferrer"
                       className={styles["repo-link"]}
-                      title="Open repository"
+                      title={Locale.Export.Artifacts.GitHubTitle}
                     >
                       <GithubIcon />
                     </a>
@@ -256,7 +259,9 @@ export function ServerList({
                         disabled={isLoading}
                       />
                     )}
-                    {status.status === "paused" ? (
+                    {status.status === "paused" ||
+                    status.status === "error" ||
+                    status.status === "undefined" ? (
                       <IconButton
                         className={styles["mcp-market-action-button"]}
                         icon={<PlayIcon />}
@@ -271,7 +276,7 @@ export function ServerList({
                           icon={<EyeIcon />}
                           text={Locale.Mcp.Market.Actions.Tools}
                           onClick={() => onViewTools(server.id)}
-                          disabled={isLoading || status.status === "error"}
+                          disabled={isLoading || status.status !== "active"}
                         />
                         <IconButton
                           className={styles["mcp-market-action-button"]}

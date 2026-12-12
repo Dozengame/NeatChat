@@ -150,8 +150,8 @@ describe("OpenAI image generation models", () => {
       "app/components/model-config.tsx",
       "utf8",
     );
-    expect(chatSource).toContain("value={headerCurrentQuality}");
-    expect(chatSource).toContain("value={headerCurrentSize}");
+    expect(chatSource).toContain("quality={headerCurrentQuality}");
+    expect(chatSource).toContain("size={headerCurrentSize}");
     expect(modelConfigSource).toContain("value={currentImageQuality}");
     expect(modelConfigSource).toContain("value={currentImageSize}");
     expect(modelConfigSource).toContain(

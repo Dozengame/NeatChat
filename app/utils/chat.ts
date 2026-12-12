@@ -98,6 +98,7 @@ export async function preProcessImageContent(
 }
 
 const imageCaches: Record<string, string> = {};
+const maxCachedPreviews = 12;
 export function cacheImageToBase64Image(imageUrl: string) {
   if (imageUrl.includes(CACHE_URL_PREFIX)) {
     if (!imageCaches[imageUrl]) {
@@ -108,10 +109,13 @@ export function cacheImageToBase64Image(imageUrl: string) {
         credentials: "include",
       })
         .then((res) => res.blob())
-        .then(
-          async (blob) =>
-            (imageCaches[imageUrl] = await compressImage(blob, 256 * 1024)),
-        ); // compressImage
+        .then(async (blob) => {
+          const preview = await compressImage(blob, 256 * 1024);
+          const keys = Object.keys(imageCaches);
+          if (keys.length >= maxCachedPreviews) delete imageCaches[keys[0]];
+          imageCaches[imageUrl] = preview;
+          return preview;
+        }); // compressImage
     }
     return Promise.resolve(imageCaches[imageUrl]);
   }
@@ -120,19 +124,42 @@ export function cacheImageToBase64Image(imageUrl: string) {
 
 export function base64Image2Blob(base64Data: string, contentType: string) {
   const byteCharacters = atob(base64Data);
-  const byteNumbers = new Array(byteCharacters.length);
+  const byteNumbers = new Uint8Array(byteCharacters.length);
   for (let i = 0; i < byteCharacters.length; i++) {
     byteNumbers[i] = byteCharacters.charCodeAt(i);
   }
-  const byteArray = new Uint8Array(byteNumbers);
-  return new Blob([byteArray], { type: contentType });
+  return new Blob([byteNumbers], { type: contentType });
+}
+
+export function originalDataUrl(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function imageThumbnail(file: Blob) {
+  if (typeof createImageBitmap !== "function") return;
+  const bitmap = await createImageBitmap(file);
+  try {
+    const scale = Math.min(1, 384 / Math.max(bitmap.width, bitmap.height));
+    if (scale === 1) return;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/webp", 0.82);
+  } finally {
+    bitmap.close();
+  }
 }
 
 export function uploadImage(file: Blob): Promise<string> {
-  if (!window._SW_ENABLED) {
-    // if serviceWorker register error, using compressImage
-    return compressImage(file, 256 * 1024);
-  }
+  if (!window._SW_ENABLED) return originalDataUrl(file);
   const body = new FormData();
   body.append("file", file);
   return fetch(UPLOAD_URL, {
