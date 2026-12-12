@@ -20,6 +20,7 @@ import {
   type ImageCreationState,
   type ImageTurnOptions,
   prepareImageTurn,
+  resolveImageRetry,
   resolveImagePrompt,
   forkImageState,
   imageTitle,
@@ -83,6 +84,7 @@ import {
   formatMcpToolResultForChat,
 } from "../mcp/display";
 import { registerChatStore } from "./chat-state-link";
+import { applyHistoryEdit } from "../utils/context-boundary";
 import {
   restoreOpenAIReasoningContext,
   getOpenAIWebSearchMode,
@@ -1497,8 +1499,13 @@ export const useChatStore = createPersistStore(
           showToast(Locale.Chat.Actions.RetryToolTraceBlocked);
           return;
         }
-        if (options?.image?.retry) {
-          const { model, providerName, parameters } = options.image.retry;
+        const imageOptions = resolveImageRetry(
+          session.messages,
+          retryIndex,
+          options?.image,
+        );
+        if (imageOptions?.retry) {
+          const { model, providerName, parameters } = imageOptions.retry;
           if (
             model !== modelConfig.model ||
             providerName !== modelConfig.providerName
@@ -1524,7 +1531,7 @@ export const useChatStore = createPersistStore(
         }
         // Save the same description that the image planner will use, including
         // follow-up answers, without rewriting the original version.
-        const content = resolveImagePrompt(input, options?.image);
+        const content = resolveImagePrompt(input, imageOptions);
         const contextBudget = getSessionContextBudget(session);
         const requestPluginIds = [
           ...(options?.pluginIds ?? session.mask.plugin ?? []),
@@ -1533,7 +1540,7 @@ export const useChatStore = createPersistStore(
           mcpClientIds: options?.mcpClientIds?.slice(),
           pluginIds: requestPluginIds,
           systemPrompt: options?.systemPrompt,
-          openaiSearchInput: options?.image
+          openaiSearchInput: imageOptions
             ? content
             : options?.openaiSearchInput ?? (isMcpResponse ? "" : content),
           grant: options?.grant,
@@ -1572,6 +1579,7 @@ export const useChatStore = createPersistStore(
         let userMessage: ChatMessage = createMessage({
           role: "user",
           content: mContent,
+          ...(imageOptions?.review ? { imagePlanOnly: true } : {}),
           ...(options?.retryOf ? { retryOf: options.retryOf } : {}),
           isMcpResponse,
           ...(!isMcpResponse &&
@@ -1798,7 +1806,7 @@ export const useChatStore = createPersistStore(
               content: input,
               attachments: attachImages ?? [],
               id: botMessage.id,
-              options: options?.image,
+              options: imageOptions,
               optimize:
                 useAppConfig.getState().imagePromptOptimization !== false,
               signal: preflightController.signal,
@@ -1833,7 +1841,10 @@ export const useChatStore = createPersistStore(
               const saved = session.messages.find(
                 (m) => m.id === userMessage.id,
               );
-              if (saved) saved.isError = true;
+              if (saved) {
+                saved.isError = true;
+                saved.imagePlanOnly = true;
+              }
               notifyRequestMutation();
               return;
             }
@@ -2698,6 +2709,22 @@ export const useChatStore = createPersistStore(
           session.stat.charCount += message.content.length;
           // TODO: should update chat count and word count
         });
+      },
+      async saveHistoryEdit(
+        session: ChatSession,
+        topic: string,
+        messages: ChatMessage[],
+      ) {
+        get().updateTargetSession(session, (live) => {
+          live.topic = topic.trim() || live.topic;
+          releaseRemovedImages(applyHistoryEdit(live, messages));
+        });
+        // A confirmed edit must survive a reload as soon as the dialog closes.
+        try {
+          await chatPersistStorage.flushNow(StoreKey.Chat);
+        } catch {
+          showToast(Locale.Chat.PersistenceFailed);
+        }
       },
       updateTargetSession(
         targetSession: ChatSession,

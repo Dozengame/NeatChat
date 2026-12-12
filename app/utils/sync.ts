@@ -3,7 +3,10 @@ import {
   ChatControllerPool,
   recoverInterruptedStreams,
 } from "../client/controller";
-import { hasClosedResponsesFunctionTrace } from "./rolling-history";
+import {
+  hasClosedResponsesFunctionTrace,
+  hasToolTrace,
+} from "./rolling-history";
 import type { ChatMessage } from "../store/chat-types";
 import { stripRetiredBuiltinContext } from "../masks/migration";
 import {
@@ -21,6 +24,7 @@ import type { ModelConfigMeta } from "./public-app-config";
 import { MODEL_CONFIG_FIELDS } from "./server-model-defaults";
 import { DEFAULT_CONTEXT_BUDGET_TOKENS } from "./context-budget";
 import { getCreationImages } from "./image-creation";
+import { isOpenAIImageGenerationModel } from "./openai-image";
 import { type BackupImages, localizeCacheReferences } from "./backup-images";
 
 function cloneSyncState<T>(value: T): T {
@@ -148,6 +152,75 @@ function validateImageSelection(session: ChatSession) {
   }
 }
 
+// Recovery marks both halves of an interrupted turn as errors. Real failures,
+// cancellations and planning decisions carry an imageIssue and remain local.
+function imageCompletions(local: ChatSession, incoming: ChatSession) {
+  const updates = new Map<string, ChatMessage>();
+  let owned = false;
+  let remote: Map<string, ChatMessage> | undefined;
+  let requests: Map<string, ChatMessage> | undefined;
+  for (const message of local.messages) {
+    if (
+      message.role !== "assistant" ||
+      !(message.streaming || message.isError) ||
+      !isOpenAIImageGenerationModel(message.model)
+    )
+      continue;
+    if (
+      ChatControllerPool.controllers[
+        ChatControllerPool.key(local.id, message.id)
+      ]
+    ) {
+      owned = true;
+      continue;
+    }
+    if (
+      !message.replyTo ||
+      message.imageIssue ||
+      message.imagePlaceholder === false ||
+      typeof message.content !== "string" ||
+      hasToolTrace(message)
+    )
+      continue;
+    remote ??= new Map(incoming.messages.map((m) => [m.id, m]));
+    const next = remote.get(message.id);
+    const version = next?.imageVersion;
+    const previous = message.imageVersion;
+    if (
+      !next ||
+      next.replyTo !== message.replyTo ||
+      next.model !== message.model ||
+      !version?.taskId ||
+      version.model !== message.model ||
+      (previous &&
+        (previous.model !== version.model ||
+          previous.taskId !== version.taskId ||
+          previous.parentVersionId !== version.parentVersionId ||
+          previous.originalPrompt !== version.originalPrompt ||
+          previous.providerName !== version.providerName)) ||
+      !getCreationImages({ messages: [next] }).length ||
+      hasToolTrace(next)
+    )
+      continue;
+
+    requests ??= new Map(local.messages.map((m) => [m.id, m]));
+    const user = requests.get(message.replyTo);
+    const source = remote.get(message.replyTo);
+    if (
+      user?.role !== "user" ||
+      source?.role !== "user" ||
+      source.isError ||
+      user.retryOf !== source.retryOf ||
+      (user.content !== source.content &&
+        JSON.stringify(user.content) !== JSON.stringify(source.content))
+    )
+      continue;
+    updates.set(next.id, cloneSyncState(next));
+    if (user.isError) updates.set(user.id, { ...user, isError: false });
+  }
+  return { updates, owned };
+}
+
 function toolProgress(message: ChatMessage) {
   const calls = new Set<string>();
   const confirmed = new Set<string>();
@@ -251,8 +324,22 @@ const MergeStates: StateMerger = {
         localSessions[detachedSession.id] = detachedSession;
       } else {
         const boundary = resolveContextBoundary(localSession, remoteSession);
+        const { updates, owned } = imageCompletions(
+          localSession,
+          remoteSession,
+        );
+        const selected = remoteSession.imageCreation?.activeVersionId;
+        const completed = selected
+          ? updates.get(selected)?.imageVersion
+          : undefined;
         if (
-          !localSession.imageCreation &&
+          !owned &&
+          (!localSession.imageCreation ||
+            (completed &&
+              remoteSession.imageCreation?.taskId === completed.taskId &&
+              localSession.imageCreation.taskId === completed.taskId &&
+              localSession.imageCreation.activeVersionId ===
+                completed.parentVersionId)) &&
           remoteSession.imageCreation &&
           (remoteSession.contextBoundaryVersion ?? 0) >=
             (localSession.contextBoundaryVersion ?? 0)
@@ -276,20 +363,46 @@ const MergeStates: StateMerger = {
             localSession.messages.push(cloneSyncState(m));
           } else {
             localSession.messages[index] = mergeToolProgress(
-              localSession.messages[index],
+              updates.get(m.id) ?? localSession.messages[index],
               m,
             );
           }
         });
 
-        // Message dates have only second precision. At a tie, restored
-        // pre-clear messages must precede the still-visible exchange.
-        localSession.messages.sort(
+        // A late image can finish after another device has already answered
+        // the next question. Sort with its request on either side of sync,
+        // retaining the actual completion date and the clear boundary.
+        const order = localSession.messages.map((message, index) => {
+          const cleared = boundary.clearedIds.has(message.id);
+          const parent =
+            message.role === "assistant" &&
+            message.imageVersion &&
+            message.replyTo
+              ? positions.get(message.replyTo)
+              : undefined;
+          const anchor =
+            parent !== undefined &&
+            localSession.messages[parent].role === "user" &&
+            boundary.clearedIds.has(localSession.messages[parent].id) ===
+              cleared
+              ? parent
+              : index;
+          return {
+            message,
+            anchor,
+            cleared,
+            time: new Date(localSession.messages[anchor].date).getTime(),
+            isReply: index !== anchor,
+          };
+        });
+        order.sort(
           (a, b) =>
-            new Date(a.date).getTime() - new Date(b.date).getTime() ||
-            Number(boundary.clearedIds.has(b.id)) -
-              Number(boundary.clearedIds.has(a.id)),
+            a.time - b.time ||
+            Number(b.cleared) - Number(a.cleared) ||
+            a.anchor - b.anchor ||
+            Number(a.isReply) - Number(b.isReply),
         );
+        localSession.messages = order.map(({ message }) => message);
         localSession.contextBoundaryVersion = boundary.version;
         localSession.clearContextIndex = boundary.index;
         if (boundary.clearedIds.size) {
@@ -585,6 +698,7 @@ export function setLocalAppState(appState: AppState) {
     const messages = new Map(
       current.messages.map((message) => [message.id, message]),
     );
+    const { updates, owned } = imageCompletions(current, snapshot);
     Object.assign(current, {
       ...snapshot,
       // JSON drops undefined fields, including the index on an explicit restore.
@@ -592,13 +706,14 @@ export function setLocalAppState(appState: AppState) {
       deletedClearedMessageIds: snapshot.deletedClearedMessageIds,
       memorySourceHash: snapshot.memorySourceHash,
       imageCreation:
-        current.imageCreation?.taskId === snapshot.imageCreation?.taskId &&
-        current.imageCreation?.activeVersionId ===
-          snapshot.imageCreation?.activeVersionId
+        owned ||
+        (current.imageCreation?.taskId === snapshot.imageCreation?.taskId &&
+          current.imageCreation?.activeVersionId ===
+            snapshot.imageCreation?.activeVersionId)
           ? current.imageCreation
           : snapshot.imageCreation,
       messages: snapshot.messages.map((message) => {
-        const local = messages.get(message.id);
+        const local = updates.get(message.id) ?? messages.get(message.id);
         if (!local) return message;
         // Preserve the exact object held by a live callback. The detached
         // upload still carries the most complete known record.
@@ -613,6 +728,7 @@ export function setLocalAppState(appState: AppState) {
       }),
     });
     recoverInterruptedStreams(current);
+    validateImageSelection(current);
     return current;
   };
   const chat = cloneSyncState(appState[StoreKey.Chat]);

@@ -4,20 +4,54 @@ import { getMessageImages, hasMessageContent } from "../utils";
 import Locale from "../locales";
 import { ConversationCopy as copy } from "../locales/conversations";
 
-function messageText(message: ChatMessage) {
-  return typeof message.content === "string"
-    ? message.content
-    : message.content
-        .filter((part) => part.type === "text")
-        .map((part) => part.text)
-        .join("\n");
+// Gemini streams flat JSON image objects between text chunks. Quoted captions
+// may contain braces and escaped quotes, so only end strings at JSON delimiters.
+const flatObject = /\{(?:[^{}"]|"[^"\\]*(?:\\.[^"\\]*)*"(?=\s*[:,}]))*\}/g;
+
+function conversationContent(message: ChatMessage) {
+  let count = getMessageImages(message).length;
+  let text =
+    typeof message.content === "string"
+      ? message.content
+      : message.content
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join("\n");
+
+  if (text.includes('"base64_image"')) {
+    text = text.replace(flatObject, (object) => {
+      let image;
+      try {
+        image = JSON.parse(object);
+      } catch {
+        return object;
+      }
+      if (image.type !== "base64_image" || typeof image.data !== "string")
+        return object;
+      count++;
+      return typeof image.text === "string" ? image.text : "";
+    });
+  }
+
+  // A cancelled stream may end inside the data field, before the type tag.
+  // Never publish an inline original just because its envelope is incomplete.
+  text = text.replace(
+    /(?:\{\s*"data"\s*:\s*")?data:image\/[\w.+-]+;base64,[a-z0-9+/=_-]+/gi,
+    () => {
+      count++;
+      return "";
+    },
+  );
+
+  if (!text.trim()) text = "";
+  const content = [text, count ? `[${copy.image(count)}]` : ""]
+    .filter(Boolean)
+    .join("\n");
+  return { text, content };
 }
 
 export function conversationText(message: ChatMessage) {
-  const count = getMessageImages(message).length;
-  return [messageText(message), count ? `[${copy.image(count)}]` : ""]
-    .filter(Boolean)
-    .join("\n");
+  return conversationContent(message).content;
 }
 
 function searchableText(message: ChatMessage) {
@@ -137,13 +171,14 @@ export function exportJson(messages: ChatMessage[]) {
 
 // Send only reviewed text. No original image URLs, model traces or implicit presets.
 export function shareText(messages: ChatMessage[]) {
-  if (!messages.some((m) => messageText(m).trim())) return [];
+  const contents = messages.map(conversationContent);
+  if (!contents.some(({ text }) => text)) return [];
   return messages.map(
-    (m): ChatMessage => ({
+    (m, index): ChatMessage => ({
       id: m.id,
       role: m.role,
       date: m.date,
-      content: conversationText(m),
+      content: contents[index].content,
     }),
   );
 }

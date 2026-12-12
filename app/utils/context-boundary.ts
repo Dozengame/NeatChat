@@ -1,4 +1,5 @@
 import { ChatControllerPool } from "../client/controller";
+import { getMessageTextContent } from "../utils";
 import { isOpenAIImageGenerationModel } from "./openai-image";
 import { hasToolTrace } from "./rolling-history";
 import type { ChatMessage, ChatSession } from "../store/chat";
@@ -33,6 +34,26 @@ function clearImageSelection(session: ChatSession, id: string) {
   }
 }
 
+// Some older conversations only record the tool or planning step on the reply.
+function preserveRetryPolicy(
+  request: ChatMessage | undefined,
+  reply: ChatMessage,
+) {
+  if (request?.role !== "user") return;
+  if (hasToolTrace(reply)) request.toolRetryBlocked = true;
+  if (
+    reply.imageIssue === "review" ||
+    reply.imageIssue === "clarify" ||
+    reply.imageIssue === "optimize"
+  )
+    request.imagePlanOnly = true;
+}
+
+export function markImageReplyEdited(message: ChatMessage) {
+  if (message.isError && isOpenAIImageGenerationModel(message.model))
+    message.imagePlaceholder = false;
+}
+
 export function applyHistoryEdit(
   session: ChatSession,
   messages: ChatMessage[],
@@ -42,16 +63,34 @@ export function applyHistoryEdit(
   const removed: ChatMessage[] = [];
   for (let i = boundary; i < session.messages.length; i++) {
     const original = session.messages[i];
-    // Older backups can carry the only evidence of a tool call in the reply.
-    // Preserve that evidence on the request before editing or reordering it.
-    if (hasToolTrace(original)) {
-      const request = retained.get(
-        original.replyTo ?? session.messages[i - 1]?.id,
+    if (original.role === "assistant")
+      preserveRetryPolicy(
+        retained.get(original.replyTo ?? session.messages[i - 1]?.id),
+        original,
       );
-      if (request?.role === "user") request.toolRetryBlocked = true;
-    }
     const edited = retained.get(original.id);
     if (!edited) removed.push(original);
+    if (
+      edited &&
+      (original.content !== edited.content || original.role !== edited.role)
+    )
+      markImageReplyEdited(edited);
+    if (
+      original.imageIssue === "review" &&
+      original.imageVersion &&
+      edited?.role === "assistant"
+    ) {
+      const prompt = getMessageTextContent(edited).trim();
+      if (prompt !== original.imageVersion.effectivePrompt) {
+        // The editor shallow-copies messages. Keep the previous version intact.
+        edited.imageVersion = {
+          ...original.imageVersion,
+          originalPrompt: prompt,
+          effectivePrompt: prompt,
+          brief: undefined,
+        };
+      }
+    }
     if (
       !edited ||
       (original.role === "assistant" && edited.role !== "assistant")
@@ -69,11 +108,11 @@ export function removeChatMessage(session: ChatSession, id: string) {
   const index = session.messages.findIndex((message) => message.id === id);
   if (index < 0) return;
   const removed = session.messages[index];
-  if (hasToolTrace(removed)) {
+  if (removed.role === "assistant") {
     const request = removed.replyTo
       ? session.messages.find((m) => m.id === removed.replyTo)
       : session.messages[index - 1];
-    if (request?.role === "user") request.toolRetryBlocked = true;
+    preserveRetryPolicy(request, removed);
   }
   if (session.clearContextIndex && index < session.clearContextIndex) {
     session.deletedClearedMessageIds = [

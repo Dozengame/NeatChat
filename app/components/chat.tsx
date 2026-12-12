@@ -85,7 +85,7 @@ import {
   createMessage,
   DEFAULT_TOPIC,
 } from "../store/chat";
-import { isToolRetryBlocked } from "../utils/rolling-history";
+import { getReplyForRetry, isToolRetryBlocked } from "../utils/rolling-history";
 import { useAccessStore } from "../store/access";
 import { SubmitKey, Theme, useAppConfig, ModelType } from "../store/config";
 import { usePluginStore } from "../store/plugin";
@@ -257,7 +257,7 @@ import {
 import { getComposerSubmitState } from "../utils/composer-submit";
 import {
   setContextBoundary,
-  applyHistoryEdit,
+  markImageReplyEdited,
   removeChatMessage,
 } from "../utils/context-boundary";
 
@@ -1062,6 +1062,7 @@ function ComposerPromptLibrary(props: {
 type ChatActionsProps = {
   uploadImages: () => void;
   uploadFiles: () => void;
+  imageModeAction?: { text: string; onClick: () => void };
   showPromptModal: () => void;
   scrollToBottom: () => void;
   showPromptHints: () => void;
@@ -1295,6 +1296,13 @@ function useChatActionsView(props: ChatActionsProps) {
                 : undefined
             }
           />
+          {props.imageModeAction && (
+            <ChatAction
+              {...props.imageModeAction}
+              description={Locale.Chat.ChatToolMenu.ImageModeDescription}
+              icon={<StyleIcon />}
+            />
+          )}
           <ChatAction
             onClick={() => props.openPromptLibrary()}
             text={Locale.Chat.ChatToolMenu.PromptLibrary}
@@ -1761,7 +1769,7 @@ export function EditMessageModal(props: { onClose: () => void }) {
             text={Locale.UI.Confirm}
             icon={<ConfirmIcon />}
             key="ok"
-            onClick={() => {
+            onClick={async () => {
               if (
                 initialBoundary !== session.contextBoundaryVersion ||
                 snapshot !== session.messages ||
@@ -1775,11 +1783,18 @@ export function EditMessageModal(props: { onClose: () => void }) {
                 );
                 return;
               }
-              chatStore.updateTargetSession(session, (s) => {
-                s.topic = topic.trim() || session.topic;
-                const removed = applyHistoryEdit(s, messages);
-                releaseRemovedImages(removed);
-              });
+              if (
+                messages.some(
+                  (m) =>
+                    m.role === "assistant" &&
+                    m.imageIssue === "review" &&
+                    !getMessageTextContent(m).trim(),
+                )
+              ) {
+                showToast(Locale.Chat.EditMessage.EmptyImagePrompt);
+                return;
+              }
+              await chatStore.saveHistoryEdit(session, topic, messages);
               props.onClose();
             }}
           />,
@@ -2647,12 +2662,10 @@ function useChatInnerView() {
       );
       return;
     }
-    const next = session.messages[index + 1];
     const botMessage =
       message.role === "assistant"
         ? message
-        : session.messages.find((m) => m.replyTo === message.id) ??
-          (next?.role === "assistant" && !next.replyTo ? next : undefined);
+        : getReplyForRetry(session.messages, index);
 
     const originalIndex = session.messages.findIndex(
       (m) => m.id === userMessage.id,
@@ -3058,6 +3071,7 @@ function useChatInnerView() {
     () => getChatHomeModeModels(headerAvailableModels, "image"),
     [headerAvailableModels],
   );
+  const canSwitchToImage = !headerModelLocked && headerImageModels.length > 0;
   const headerCurrentModelName = useMemo(() => {
     const model = headerAvailableModels.find(
       (item) =>
@@ -5371,6 +5385,19 @@ function useChatInnerView() {
     getImagePreviewDialogLabel(),
   );
   const imagePreviewTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const imageModeAction =
+    !showEmptyState && !isImageMode && canSwitchToImage && !composerQaScenario
+      ? {
+          text: baseImage
+            ? Locale.Chat.ChatToolMenu.ResumeImage
+            : Locale.Chat.ChatToolMenu.CreateImage,
+          onClick: () => {
+            setShowChatActionMenu(false);
+            selectEmptyComposerMode("image");
+            inputRef.current?.focus({ preventScroll: true });
+          },
+        }
+      : undefined;
   const openPromptLibrary = () => {
     setPromptHints([]);
     setChatActionMenuView("prompt-library");
@@ -6458,6 +6485,8 @@ function useChatInnerView() {
                                             isContext,
                                           );
                                           if (m) {
+                                            if (m.content !== newContent)
+                                              markImageReplyEdited(m);
                                             m.content = newContent;
                                           }
                                         },
@@ -6739,6 +6768,7 @@ function useChatInnerView() {
                 <ChatActions
                   uploadImages={() => handleUploadAttachments("image")}
                   uploadFiles={() => handleUploadAttachments("file")}
+                  imageModeAction={imageModeAction}
                   imageSlotsFull={imageSlotsFull}
                   fileSlotsFull={fileSlotsFull}
                   menuView={chatActionMenuView}
@@ -6796,7 +6826,7 @@ function useChatInnerView() {
                   >
                     {t("分析文件", "Analyze file")}
                   </button>
-                  {headerImageModels.length > 0 && !headerModelLocked && (
+                  {canSwitchToImage && (
                     <button
                       type="button"
                       onClick={() => selectEmptyComposerMode("image")}
@@ -6840,22 +6870,6 @@ function useChatInnerView() {
                 }
               />
             )}
-            {!isImageMode &&
-              !showEmptyState &&
-              !headerModelLocked &&
-              headerImageModels.length > 0 &&
-              !composerQaScenario && (
-                <div className={workspace.quick}>
-                  <button
-                    type="button"
-                    onClick={() => selectEmptyComposerMode("image")}
-                  >
-                    {baseImage
-                      ? t("继续改图", "Resume image")
-                      : t("图片创作", "Create image")}
-                  </button>
-                </div>
-              )}
             {userInput.length > 3000 && !fileSlotsFull && !isImageMode && (
               <div className={workspace.quick}>
                 <button

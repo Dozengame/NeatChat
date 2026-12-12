@@ -64,6 +64,15 @@
     padding: 20px;
     overflow-y: auto;
 
+    &.mask-presets {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 880px);
+      grid-auto-rows: max-content;
+      justify-content: center;
+      padding-inline: 32px;
+    }
+
     .mask-filter {
       width: 100%;
       max-width: 100%;
@@ -440,6 +449,11 @@
 
     .mask-page-body {
       padding: 12px;
+
+      &.mask-presets {
+        padding-right: max(10px, env(safe-area-inset-right, 0px));
+        padding-left: max(10px, env(safe-area-inset-left, 0px));
+      }
     }
   }
 

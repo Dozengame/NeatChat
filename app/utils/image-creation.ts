@@ -2,9 +2,10 @@ import { z } from "zod";
 import type { ChatSession } from "../store/chat";
 import type { ChatMessage } from "../store/chat-types";
 import type { LLMApi, LLMConfig, MultimodalContent } from "../client/types";
-import { getMessageImages } from "../utils";
+import { getMessageImages, getMessageTextContent } from "../utils";
 import Locale, { getLang } from "../locales";
 import { ATTACHMENT_WIRE_HEADER_PATTERN } from "./attachment-wire";
+import { getReplyForRetry } from "./rolling-history";
 import {
   isGptImageGenerationModel,
   isOpenAIImageGenerationModel,
@@ -276,6 +277,7 @@ export async function planImagePrompt(
 
 export type ImageTurnOptions = {
   retry?: ImageVersion;
+  confirmReview?: boolean;
   promptOverride?: string;
   skipOptimization?: boolean;
   review?: boolean;
@@ -283,6 +285,45 @@ export type ImageTurnOptions = {
   additionalRequest?: string;
   replaceDescription?: boolean;
 };
+
+// Retrying the question repeats the planning step. Only a dedicated action
+// on the reply may consume a pending preview, answer or fallback.
+export function resolveImageRetry(
+  messages: ChatMessage[],
+  requestIndex: number,
+  options?: ImageTurnOptions,
+) {
+  const request = messages[requestIndex];
+  if (!options?.retry)
+    return request?.imagePlanOnly ? { ...options, review: true } : options;
+  if (
+    options.review ||
+    options.promptOverride?.trim() ||
+    options.additionalRequest?.trim()
+  )
+    return options;
+  if (!request) return options;
+  const reply = getReplyForRetry(messages, requestIndex);
+  switch (reply?.imageIssue) {
+    case "review":
+      if (options.confirmReview) {
+        // Previously edited previews may still have an older stored prompt.
+        const visible = getMessageTextContent(reply).trim();
+        if (visible && visible !== options.retry.effectivePrompt)
+          return { ...options, promptOverride: visible };
+        if (visible) return options;
+      }
+      break;
+    case "optimize":
+      if (options.skipOptimization) return options;
+      break;
+    case "clarify":
+      break;
+    default:
+      if (!request.imagePlanOnly) return options;
+  }
+  return { retry: options.retry, review: true };
+}
 
 export function resolveImagePrompt(
   input: string,

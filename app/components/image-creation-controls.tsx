@@ -280,7 +280,11 @@ export function ImageResultActions(props: {
         </button>
       )}
       {message.imageIssue === "review" && (
-        <button type="button" disabled={disabled} onClick={() => onRetry()}>
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => onRetry({ confirmReview: true })}
+        >
           {t("按此生成", "Generate")}
         </button>
       )}

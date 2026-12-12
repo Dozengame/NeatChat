@@ -295,7 +295,7 @@ test("manual refinement waits through repeated simple answers even with history 
   expect(
     sent.map((r) => JSON.parse(getMessageTextContent(r.messages[1])).request),
   ).toEqual(descriptions);
-  await retryLastImage();
+  await retryLastImage({ confirmReview: true });
   expect(sent).toHaveLength(4);
   expect(sent[3].imageRequest?.prompt).toBe(plannerOutput.prompt);
   expect(generated).toBe(1);
@@ -312,7 +312,7 @@ test.each([true, false])(
       expect(store().currentSession().messages.at(-1)?.imageIssue).toBe(
         "review",
       );
-      await retryLastImage();
+      await retryLastImage({ confirmReview: true });
     }
     expect(sent).toHaveLength(3);
     expect(sent[2].imageRequest?.prompt).toBe(plannerOutput.prompt);
@@ -342,7 +342,7 @@ test("manual poster refinement preserves its base and references when a failed p
     imageVersion: { originalPrompt: prompt, parentVersionId: s.messages[1].id },
   });
   expect(generated).toBe(1);
-  await retryLastImage();
+  await retryLastImage({ confirmReview: true });
   expect(generated).toBe(2);
   expect(sent.at(-1)?.imageRequest).toMatchObject({
     prompt: s.messages[7].content,
@@ -376,6 +376,105 @@ test.each([true, false])(
     });
   },
 );
+test.each(["review", "clarify", "optimize"])(
+  "generic retry of a %s request can only produce another plan",
+  async (issue) => {
+    if (issue === "clarify") nextPlan = JSON.stringify({ question: "颜色？" });
+    if (issue === "optimize") nextPlan = "invalid";
+    await store().onUserInput("海报", [], false, {
+      image: { review: issue === "review" },
+    });
+    const s = store().currentSession();
+    expect(s.messages.at(-1)?.imageIssue).toBe(issue);
+    s.messages = JSON.parse(JSON.stringify(s.messages));
+    nextPlan = JSON.stringify(plannerOutput);
+    await retryLastImage();
+    expect(s.messages.at(-1)?.imageIssue).toBe("review");
+    expect(sent.map((r) => r.openaiPurpose)).toEqual([
+      "image-brief",
+      "image-brief",
+    ]);
+    expect(generated).toBe(0);
+    await retryLastImage({ confirmReview: true });
+    expect(generated).toBe(1);
+    expect(sent.at(-1)?.imageRequest?.prompt).toBe(plannerOutput.prompt);
+  },
+);
+test("a retry stays in review after deleting the preview", async () => {
+  await store().onUserInput("cat", [], false, { image: { review: true } });
+  const s = store().currentSession();
+  removeChatMessage(s, s.messages[1].id);
+  await store().onUserInput("cat", [], false, { retryOf: s.messages[0].id });
+  expect(generated).toBe(0);
+  expect(s.messages.at(-1)?.imageIssue).toBe("review");
+});
+
+test.each(["delete", "batch-delete", "change-role"])(
+  "a legacy preview still protects its question after %s",
+  async (action) => {
+    await store().onUserInput("cat", [], false, { image: { review: true } });
+    const s = store().currentSession();
+    const [question, preview] = s.messages;
+    delete question.imagePlanOnly;
+    if (action === "delete") removeChatMessage(s, preview.id);
+    else
+      await store().saveHistoryEdit(
+        s,
+        s.topic,
+        action === "batch-delete"
+          ? [{ ...question }]
+          : [{ ...question }, { ...preview, role: "system" }],
+      );
+    expect(s.messages[0].imagePlanOnly).toBe(true);
+    await store().onUserInput("cat", [], false, {
+      retryOf: question.id,
+      image:
+        action === "change-role" ? { retry: preview.imageVersion } : undefined,
+    });
+    expect(generated).toBe(0);
+    expect(s.messages.at(-1)?.imageIssue).toBe("review");
+  },
+);
+test("confirming an older edited preview uses the visible description", async () => {
+  await store().onUserInput("cat", [], false, { image: { review: true } });
+  const s = store().currentSession();
+  s.messages[1].content = "a tabby";
+  delete s.messages[0].imagePlanOnly;
+  await retryLastImage({ confirmReview: true });
+  expect(generated).toBe(1);
+  expect(sent.at(-1)?.imageRequest?.prompt).toBe("a tabby");
+  expect(s.messages.at(-2)?.content).toBe("a tabby");
+});
+
+test("batch editing a preview changes exactly the confirmed request without rerunning the planner", async () => {
+  await send("cat");
+  const s = store().currentSession();
+  const reference = "data:image/png;base64,reference";
+  await store().onUserInput("海报", [reference], false, {
+    image: { review: true },
+  });
+  const original = s.messages.at(-1)!;
+  const edited = "海报标题改为「冬日限定」";
+  await store().saveHistoryEdit(
+    s,
+    s.topic,
+    s.messages.map((m) =>
+      m === original ? { ...m, content: edited } : { ...m },
+    ),
+  );
+  expect(original.imageVersion?.effectivePrompt).toBe(plannerOutput.prompt);
+  expect(s.messages.at(-1)?.imageVersion?.brief).toBeUndefined();
+  expect(s.messages.at(-1)?.imageVersion?.effectivePrompt).toBe(edited);
+  expect(generated).toBe(1);
+  await retryLastImage({ confirmReview: true });
+  expect(sent).toHaveLength(3);
+  expect(sent.at(-1)?.imageRequest).toMatchObject({
+    prompt: edited,
+    images: ["data:image/png;base64,picture1", reference],
+  });
+  expect(getMessageTextContent(s.messages.at(-2)!)).toBe(edited);
+  expect(s.messages.at(-1)?.imageVersion?.brief).toBeUndefined();
+});
 test("preview waits for user and edited prompt bypasses a second model pass", async () => {
   await store().onUserInput("海报", [], false, { image: { review: true } });
   const s = store().currentSession();

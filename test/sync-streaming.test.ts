@@ -17,7 +17,10 @@ jest.mock("../app/utils/cloud", () => ({
   createSyncClient: jest.fn(),
 }));
 
-import { isToolRetryBlocked } from "../app/utils/rolling-history";
+import {
+  getHistoryTurns,
+  isToolRetryBlocked,
+} from "../app/utils/rolling-history";
 import { getClientApi } from "../app/client/api";
 import { ChatControllerPool } from "../app/client/controller";
 import type { ChatOptions } from "../app/client/types";
@@ -40,6 +43,8 @@ import {
   parseBackup,
 } from "../app/utils/sync";
 import {
+  applyHistoryEdit,
+  markImageReplyEdited,
   removeChatMessage,
   setContextBoundary,
 } from "../app/utils/context-boundary";
@@ -472,6 +477,219 @@ test("image selection is validated against the merged context boundary, never an
   });
 });
 
+function imageSnapshot(complete: boolean, editing = false) {
+  const session = useChatStore.getState().ensureCurrentSessionSaved();
+  const model = "gpt-image-2";
+  const version = {
+    taskId: "project",
+    model,
+    providerName: "OpenAI",
+    parameters: {},
+    originalPrompt: "blue sky",
+    effectivePrompt: "blue sky",
+    referenceCount: 0,
+    parentVersionId: editing ? "base" : undefined,
+  };
+  const image = createMessage({
+    id: "reply",
+    date: complete ? "2026-03-01T10:00:03Z" : "2026-03-01T10:00:01Z",
+    role: "assistant",
+    model,
+    replyTo: "request",
+    streaming: !complete,
+    imageVersion: version,
+    content: complete
+      ? [{ type: "image_url", image_url: { url: "finished.png" } }]
+      : "Generating…",
+  });
+  return withChats({
+    ...session,
+    messages: [
+      ...(editing
+        ? [
+            createMessage({
+              id: "base",
+              date: "2026-03-01T09:59:59Z",
+              role: "assistant",
+              model,
+              content: [{ type: "image_url", image_url: { url: "base.png" } }],
+            }),
+          ]
+        : []),
+      createMessage({
+        id: "request",
+        date: "2026-03-01T10:00:00Z",
+        role: "user",
+        content: "blue sky",
+      }),
+      image,
+    ],
+    imageCreation:
+      complete || editing
+        ? {
+            taskId: version.taskId,
+            activeVersionId: complete ? image.id : "base",
+          }
+        : undefined,
+  });
+}
+
+test.each([false, true])(
+  "a second import repairs an interrupted image turn and the next upload (editing=%s)",
+  async (editing) => {
+    const stale = imageSnapshot(false, editing);
+    const fresh = imageSnapshot(true, editing);
+    if (!editing)
+      delete stale[StoreKey.Chat].sessions[0].messages[1].imageVersion;
+    const restore = (state: typeof stale) => {
+      const merged = mergeAppState(
+        getLocalAppState(),
+        parseBackup(serializeBackup(state)),
+      );
+      setLocalAppState(merged);
+      return merged[StoreKey.Chat].sessions[0];
+    };
+    restore(stale);
+    expect(
+      useChatStore.getState().currentSession().messages.at(-2)?.isError,
+    ).toBe(true);
+    const merged = restore(fresh);
+    const uploaded = jest.fn<void, [ChatSession]>();
+    (createSyncClient as jest.Mock).mockReturnValue({
+      get: async () => serializeBackup(stale),
+      set: (_key: string, value: string) =>
+        uploaded(parseBackup(value)[StoreKey.Chat]!.sessions[0]),
+    });
+    await useSyncStore.getState().sync();
+    for (const session of [
+      merged,
+      useChatStore.getState().currentSession(),
+      uploaded.mock.calls[0][0],
+    ]) {
+      expect(session.messages.at(-2)?.isError).toBeFalsy();
+      expect(session.messages.at(-1)).toEqual(
+        fresh[StoreKey.Chat].sessions[0].messages.at(-1),
+      );
+      expect(session.imageCreation?.activeVersionId).toBe("reply");
+    }
+  },
+);
+
+test("a late image stays paired with its request when another question has been answered", () => {
+  const stale = imageSnapshot(false);
+  const session = stale[StoreKey.Chat].sessions[0];
+  session.messages.push(
+    createMessage({
+      id: "next",
+      role: "user",
+      content: "second question",
+      date: "2026-03-01T10:00:02Z",
+    }),
+    createMessage({
+      id: "answer",
+      role: "assistant",
+      replyTo: "next",
+      content: "answer",
+      date: "2026-03-01T10:00:02Z",
+    }),
+  );
+  setLocalAppState(stale);
+  const completed = imageSnapshot(true);
+  const merged = mergeAppState(getLocalAppState(), completed);
+  setLocalAppState(merged);
+  for (const s of [
+    merged[StoreKey.Chat].sessions[0],
+    useChatStore.getState().currentSession(),
+    mergeAppState(completed, merged)[StoreKey.Chat].sessions[0],
+  ]) {
+    expect(
+      getHistoryTurns(s.messages, 0).map((t) => t.messages.map((m) => m.id)),
+    ).toEqual([
+      ["request", "reply"],
+      ["next", "answer"],
+    ]);
+  }
+});
+
+test.each(["single", "batch"])(
+  "preserves a %s edit of a recovered image reply even when it remains an error",
+  (mode) => {
+    setLocalAppState(imageSnapshot(false));
+    const session = useChatStore.getState().currentSession();
+    const reply = session.messages[1];
+    expect(reply.imagePlaceholder).toBe(true);
+    if (mode === "single") {
+      markImageReplyEdited(reply);
+      reply.content = "manual correction";
+    } else {
+      applyHistoryEdit(
+        session,
+        session.messages.map((m) =>
+          m.id === reply.id ? { ...m, content: "manual correction" } : { ...m },
+        ),
+      );
+    }
+    const merged = mergeAppState(getLocalAppState(), imageSnapshot(true));
+    setLocalAppState(merged);
+    for (const s of [merged[StoreKey.Chat].sessions[0], session]) {
+      expect(s.messages[1]).toMatchObject({
+        imagePlaceholder: false,
+        isError: true,
+        content: "manual correction",
+      });
+      expect(s.imageCreation?.activeVersionId).toBeUndefined();
+    }
+  },
+);
+
+test("an unowned streaming image advances before recovery, without reviving cleared context", () => {
+  const stale = imageSnapshot(false);
+  setContextBoundary(stale[StoreKey.Chat].sessions[0], true);
+  stale[StoreKey.Chat].sessions[0].messages.push(
+    createMessage({ date: "2026-03-01T10:00:02Z", content: "after clear" }),
+  );
+  const merged = mergeAppState(stale, imageSnapshot(true));
+  setLocalAppState(merged);
+  const live = useChatStore.getState().currentSession();
+  expect(live.messages[1].streaming).toBe(false);
+  expect(live.messages[1].isError).toBeFalsy();
+  expect(live.clearContextIndex).toBe(2);
+  expect(live.messages[2].content).toBe("after clear");
+  expect(live.imageCreation).toBeUndefined();
+});
+
+test.each([
+  "request",
+  "user edit",
+  "task",
+  "parent",
+  "edited",
+  "cancelled",
+  "tool",
+] as const)(
+  "a matching image ID does not override a conflicting %s",
+  (conflict) => {
+    setLocalAppState(imageSnapshot(false));
+    const session = useChatStore.getState().currentSession();
+    const local = session.messages[1];
+    if (conflict === "request") local.replyTo = "other";
+    if (conflict === "user edit") session.messages[0].content = "red sky";
+    if (conflict === "task") local.imageVersion!.taskId = "other";
+    if (conflict === "parent") local.imageVersion!.parentVersionId = "other";
+    if (conflict === "edited") {
+      local.isError = false;
+      local.content = "local revision";
+    }
+    if (conflict === "cancelled") local.imageIssue = "cancelled";
+    if (conflict === "tool") local.tools = [{ id: "call", index: 0 }];
+    const merged = mergeAppState(getLocalAppState(), imageSnapshot(true));
+    setLocalAppState(merged);
+    expect(session.messages[1]).toBe(local);
+    expect(session.messages[0].isError).toBe(true);
+    expect(session.imageCreation?.activeVersionId).toBeUndefined();
+  },
+);
+
 test.each([false, true])(
   "image completion attaches to the reconciled session (has previous image: %s)",
   async (existing) => {
@@ -507,7 +725,20 @@ test.each([false, true])(
     expect(editing.imageRequest?.images).toEqual(
       existing ? ["original-v1"] : [],
     );
-    setLocalAppState(getLocalAppState());
+    const incoming = getLocalAppState();
+    const session = incoming[StoreKey.Chat].sessions[0];
+    const reply = session.messages.at(-1)!;
+    reply.streaming = false;
+    reply.content = [{ type: "image_url", image_url: { url: "remote.png" } }];
+    session.imageCreation = {
+      taskId: reply.imageVersion!.taskId,
+      activeVersionId: reply.id,
+    };
+    const merged = mergeAppState(getLocalAppState(), incoming);
+    expect(merged[StoreKey.Chat].sessions[0].messages.at(-1)?.streaming).toBe(
+      true,
+    );
+    setLocalAppState(merged);
     const live = store.currentSession();
     expect(live).not.toBe(original);
     expect(live.messages.at(-1)).toBe(original.messages.at(-1));
