@@ -266,6 +266,7 @@ export function buildPublicAppConfig(now = new Date()): PublicAppConfig {
     openaiDisabledFeatures: serverConfig.openaiDisabledFeatures,
     lockedFields,
     serverFlags: {
+      enableMcp: serverConfig.enableMcp,
       needCode: serverConfig.needCode,
       hideUserApiKey: serverConfig.hideUserApiKey,
       hideBalanceQuery: serverConfig.hideBalanceQuery,

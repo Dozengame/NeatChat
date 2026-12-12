@@ -92,6 +92,40 @@ test("full-screen instructions update the count and restore personal text, inclu
   expect(screen.getByRole("button", { name: labels.Reset })).toBeDisabled();
 });
 
+test("category buttons align the section in the settings list without scrolling ancestors", async () => {
+  useAppConfig.setState(DEFAULT_CONFIG);
+  render(
+    <MemoryRouter>
+      <Settings />
+    </MemoryRouter>,
+  );
+  const nav = within(
+    screen.getByRole("navigation", { name: Locale.Settings.Navigate }),
+  );
+  const list = document.querySelector<HTMLElement>("[data-settings-scroll]")!;
+  list.style.paddingTop = "10px";
+  const rect = list.getBoundingClientRect();
+  list.getBoundingClientRect = () => ({ ...rect, top: 158, height: 642 });
+  const sections = Locale.Settings.Sections;
+  for (const [id, title, offset] of [
+    ["model", sections.Model.Title, 2400],
+    ["general", sections.General.Title, 0],
+    ["dialog", sections.Chat.Title, 630],
+  ] as const) {
+    const section = document.getElementById("settings-section-" + id)!;
+    section.scrollIntoView = jest.fn();
+    section.getBoundingClientRect = () => ({
+      ...rect,
+      top: 168 + offset - list.scrollTop,
+      height: 1050,
+    });
+    fireEvent.click(nav.getByRole("button", { name: title }));
+    await waitFor(() => expect(section).toHaveFocus());
+    expect(section.scrollIntoView).not.toHaveBeenCalled();
+    expect(list.scrollTop).toBe(offset);
+  }
+});
+
 test("search jumps to visible settings without matching private text and preserves new preferences", async () => {
   useAppConfig.setState({
     ...DEFAULT_CONFIG,
