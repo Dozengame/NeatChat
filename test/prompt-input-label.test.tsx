@@ -1,5 +1,27 @@
-import { render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { showPrompt } from "../app/components/ui-lib-actions";
 import { PromptInput } from "../app/components/ui-lib-prompt-input";
+import Locale from "../app/locales";
+
+jest.mock("../app/icons/cancel.svg", () => () => null);
+jest.mock("../app/icons/confirm.svg", () => () => null);
+jest.mock("../app/icons/close.svg", () => () => null);
+jest.mock("../app/icons/max.svg", () => () => null);
+
+test("the prompt dialog keeps successive edits visible and confirms the displayed text", async () => {
+  let result!: Promise<string>;
+  act(() => {
+    result = showPrompt("Edit", "one leaf", 8, { ariaLabel: "Description" });
+  });
+  const input = screen.getByRole("textbox", { name: "Description" });
+  for (const value of ["two", "two leaves", "two leaves\nno shadow"]) {
+    fireEvent.change(input, { target: { value } });
+    expect(input).toHaveValue(value);
+  }
+  fireEvent.click(screen.getByText(Locale.UI.Confirm));
+  await expect(result).resolves.toBe("two leaves\nno shadow");
+  expect(input).not.toBeInTheDocument();
+});
 
 describe("PromptInput label", () => {
   test("keeps the value-derived fallback label when no explicit aria label is provided", () => {

@@ -16,6 +16,7 @@ import {
   PromptRecommendations,
 } from "./prompt-library-actions";
 import workspace from "./image-creation-controls.module.scss";
+import { getImageDownloadName } from "../utils/image-download";
 import { ATTACHMENT_WIRE_HEADER_PATTERN } from "../utils/attachment-wire";
 import { useDebouncedCallback } from "use-debounce";
 import Image from "next/image";
@@ -256,7 +257,7 @@ import {
 import { getComposerSubmitState } from "../utils/composer-submit";
 import {
   setContextBoundary,
-  invalidateHistorySummary,
+  applyHistoryEdit,
   removeChatMessage,
 } from "../utils/context-boundary";
 
@@ -399,26 +400,6 @@ function chatActionModalsReducer(
   };
 }
 
-function getImageDownloadName(src: string) {
-  const fallbackName = "generated-image.png";
-  const decodeFileName = (fileName: string) => {
-    try {
-      return decodeURIComponent(fileName);
-    } catch {
-      return fileName;
-    }
-  };
-
-  try {
-    const url = new URL(src, window.location.href);
-    const fileName = url.pathname.split("/").filter(Boolean).pop();
-    return fileName ? decodeFileName(fileName) : fallbackName;
-  } catch {
-    const fileName = src.split("/").filter(Boolean).pop()?.split("?")[0];
-    return fileName ? decodeFileName(fileName) : fallbackName;
-  }
-}
-
 function triggerFileDownload(url: string, fileName: string) {
   if (!url) return;
 
@@ -460,10 +441,9 @@ async function shareImageFile(blob: Blob, fileName: string) {
   return true;
 }
 
-async function downloadImage(src: string) {
+async function downloadImage(src: string, topic?: string, version?: number) {
   if (!src) return;
 
-  const fileName = getImageDownloadName(src);
   try {
     const response = await fetch(src);
     if (!response.ok) {
@@ -471,6 +451,11 @@ async function downloadImage(src: string) {
     }
 
     const blob = await response.blob();
+    const fileName = getImageDownloadName(src, {
+      topic,
+      version,
+      mimeType: blob.type,
+    });
     if (isMobileSaveTarget()) {
       try {
         if (await shareImageFile(blob, fileName)) {
@@ -490,7 +475,7 @@ async function downloadImage(src: string) {
   } catch (error) {
     console.warn("[Image Download] Falling back to direct link", error);
     showToast(Locale.ImageActions.OpenedOriginal);
-    triggerFileDownload(src, fileName);
+    triggerFileDownload(src, getImageDownloadName(src, { topic, version }));
   }
 }
 
@@ -1792,16 +1777,8 @@ export function EditMessageModal(props: { onClose: () => void }) {
               }
               chatStore.updateTargetSession(session, (s) => {
                 s.topic = topic.trim() || session.topic;
-                const retainedIds = new Set(messages.map((m) => m.id));
-                releaseRemovedImages(
-                  s.messages
-                    .slice(originalBoundary)
-                    .filter((m) => !retainedIds.has(m.id)),
-                );
-                s.messages = s.messages
-                  .slice(0, originalBoundary)
-                  .concat(messages);
-                invalidateHistorySummary(s);
+                const removed = applyHistoryEdit(s, messages);
+                releaseRemovedImages(removed);
               });
               props.onClose();
             }}
@@ -1981,6 +1958,7 @@ function useChatInnerView() {
   const [userInput, setUserInput] = useState(
     () => localStorage.getItem(unfinishedInputKey) ?? "",
   );
+  const recalledImageQuestion = useRef<string>();
   const [isChatInputFocused, setIsChatInputFocused] = useState(false);
   const [isLoading, setIsLoading] = useReducer(
     (_: boolean, next: boolean) => next,
@@ -2169,12 +2147,13 @@ function useChatInnerView() {
   const lastQuestion = session.messages.at(-1);
   const pendingClarification =
     isImageMode &&
-    !historyOff &&
     lastQuestion?.imageIssue === "clarify" &&
     lastQuestion.imageVersion &&
+    (!historyOff || lastQuestion.imageVersion.reviewPending === true) &&
     (session.clearContextIndex ?? 0) < session.messages.length &&
     (!session.imageCreation ||
       lastQuestion.imageVersion.taskId === session.imageCreation.taskId) &&
+    // History off means no active base, even for a pending review.
     lastQuestion.imageVersion.parentVersionId === baseImage?.id
       ? lastQuestion
       : undefined;
@@ -2429,6 +2408,7 @@ function useChatInnerView() {
   // only search prompts when user input is short
   const SEARCH_TEXT_LIMIT = 30;
   const onInput = (text: string) => {
+    if (!text.trim()) recalledImageQuestion.current = undefined;
     if (showChatActionMenu && text.trim()) setShowChatActionMenu(false);
     setUserInput(text);
     const n = text.trim().length;
@@ -2513,7 +2493,11 @@ function useChatInnerView() {
     }
 
     if (!hasComposerAttachments && pendingClarification && !review) {
-      onResend(pendingClarification, { additionalRequest: finalUserInput });
+      onResend(pendingClarification, {
+        additionalRequest: finalUserInput,
+        replaceDescription:
+          recalledImageQuestion.current === pendingClarification.id,
+      });
       return;
     }
     setIsLoading(true);
@@ -2587,14 +2571,20 @@ function useChatInnerView() {
         .slice(session.clearContextIndex ?? 0)
         .reverse()
         .find((m) => m.role === "user" && !m.isMcpResponse);
-      if (previous)
-        setUserInput(
+      if (previous) {
+        const recalled =
           previous.openaiSearchInput ??
-            getMessageTextContent(previous).split(
-              ATTACHMENT_WIRE_HEADER_PATTERN,
-              1,
-            )[0],
-        );
+          getMessageTextContent(previous).split(
+            ATTACHMENT_WIRE_HEADER_PATTERN,
+            1,
+          )[0];
+        // ↑ restores the entire description, not a new answer to append.
+        recalledImageQuestion.current =
+          recalled && pendingClarification?.replyTo === previous.id
+            ? pendingClarification.id
+            : undefined;
+        setUserInput(recalled);
+      }
       e.preventDefault();
       return;
     }
@@ -2712,8 +2702,10 @@ function useChatInnerView() {
       })
       .finally(() => setIsLoading(false));
     scrollToBottom();
-    if (options?.additionalRequest && pendingClarification?.id === message.id)
+    if (options?.additionalRequest && pendingClarification?.id === message.id) {
+      recalledImageQuestion.current = undefined;
       setUserInput("");
+    }
     // 只在非移动设备上聚焦输入框
     if (!isCompactScreen) {
       inputRef.current?.focus();
@@ -4617,8 +4609,17 @@ function useChatInnerView() {
     }
 
     const dom = inputRef.current;
+    const questionKey = unfinishedInputKey + ":image-question";
+    recalledImageQuestion.current =
+      localStorage.getItem(questionKey) ?? undefined;
     return () => {
-      localStorage.setItem(unfinishedInputKey, dom?.value ?? "");
+      const draft = dom?.value ?? "";
+      localStorage.setItem(unfinishedInputKey, draft);
+      if (draft && recalledImageQuestion.current) {
+        localStorage.setItem(questionKey, recalledImageQuestion.current);
+      } else {
+        localStorage.removeItem(questionKey);
+      }
     };
   }, [composerQaScenario, markdownStressQaEnabled, unfinishedInputKey]);
 
@@ -5358,7 +5359,10 @@ function useChatInnerView() {
     Locale.ImageEditor.Title,
   );
   const editingAttachmentImageIndexRef = useRef<number | null>(null);
-  const [previewImage, setPreviewImage] = useState<string | null>(null);
+  const [previewImage, setPreviewImage] = useState<{
+    src: string;
+    version?: number;
+  } | null>(null);
   const [previewImageActionLabels, setPreviewImageActionLabels] = useState(
     getImageActionLabels(),
   );
@@ -5641,12 +5645,13 @@ function useChatInnerView() {
     (
       src: string,
       options?: { trigger?: HTMLButtonElement | null; label?: string },
+      version?: number,
     ) => {
       imagePreviewTriggerRef.current = options?.trigger ?? null;
       setPreviewImageActionLabels(getImageActionLabels(options?.label));
       setPreviewImageAlt(getImagePreviewAlt(options?.label));
       setPreviewImageDialogLabel(getImagePreviewDialogLabel(options?.label));
-      setPreviewImage(src);
+      setPreviewImage({ src, version });
     },
     [],
   );
@@ -6364,6 +6369,12 @@ function useChatInnerView() {
                   const singleMessageImageLabel = getMessageImageLabel(0, 1);
                   const versionNumber =
                     versions.findIndex((v) => v.id === message.id) + 1;
+                  const previewMessageImage: typeof openImagePreview = (
+                    src,
+                    options,
+                  ) => openImagePreview(src, options, versionNumber);
+                  const downloadMessageImage = (src: string) =>
+                    downloadImage(src, session.topic, versionNumber);
                   const imageActions =
                     !isUser &&
                     !isContext &&
@@ -6518,15 +6529,15 @@ function useChatInnerView() {
                                     actionLabels={getImageActionLabels(
                                       singleMessageImageLabel,
                                     )}
-                                    onPreview={openImagePreview}
-                                    onDownload={downloadImage}
+                                    onPreview={previewMessageImage}
+                                    onDownload={downloadMessageImage}
                                   />
                                 )}
                                 {messageImages.length > 1 && (
                                   <MessageImageGallery
                                     images={messageImages}
-                                    onPreview={openImagePreview}
-                                    onDownload={downloadImage}
+                                    onPreview={previewMessageImage}
+                                    onDownload={downloadMessageImage}
                                   />
                                 )}
                               </div>
@@ -6543,7 +6554,7 @@ function useChatInnerView() {
                               historyOff={historyOff}
                               onSelect={() => chooseBase(message)}
                               onRetry={(opts) => onResend(message, opts)}
-                              onDownload={downloadImage}
+                              onDownload={downloadMessageImage}
                               onDelete={() => onDelete(message.id)}
                             />
                           )}
@@ -7633,7 +7644,13 @@ function useChatInnerView() {
               className={styles["image-preview-button"]}
               aria-label={previewImageActionLabels.download}
               title={previewImageActionLabels.download}
-              onClick={() => downloadImage(previewImage)}
+              onClick={() =>
+                downloadImage(
+                  previewImage.src,
+                  session.topic,
+                  previewImage.version,
+                )
+              }
             >
               <DownloadIcon />
             </button>
@@ -7649,7 +7666,7 @@ function useChatInnerView() {
           </div>
           <Image
             className={styles["image-preview-image"]}
-            src={previewImage}
+            src={previewImage.src}
             alt={previewImageAlt}
             width={1600}
             height={1200}
