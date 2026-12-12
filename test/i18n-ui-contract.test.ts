@@ -158,6 +158,15 @@ describe("English UI localization contract", () => {
     const en = read("app/locales/en.ts");
     const requiredGroups = [
       "Sections",
+      "HistoryMode",
+      "ModelGroups",
+      "ContextBudget",
+      "UndoReset",
+      "ContextRecoveryPending",
+      "OpenAIRequestTooLarge",
+      "OpenAIResponseIncomplete",
+      "OpenAIResponseTimeout",
+      "OpenAIInvalidToolCall",
       "ChatToolMenu",
       "ModelMenu",
       "HomeMode",

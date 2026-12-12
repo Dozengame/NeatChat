@@ -45,6 +45,9 @@ import {
   resolveLockedFields,
 } from "../app/utils/public-app-config";
 import { resolveServerModelConfig } from "../app/utils/server-model-defaults";
+import { resolveSummaryRequestConfig } from "../app/utils/summary-request";
+import { buildOpenAIModelTestRequest } from "../app/utils/openai-model-test";
+import { useAppConfig } from "../app/store/config";
 import { parseUpdateAnnouncementJson } from "../app/utils/update-announcement";
 import {
   CUSTOM_INSTRUCTIONS_MAX_LENGTH,
@@ -80,6 +83,23 @@ describe("OpenAI Responses config", () => {
     process.env = originalEnv;
   });
 
+  test("publishes only validated gateway restrictions and re-evaluates the selected model",()=>{
+    process.env.DEFAULT_MODEL = "gpt-6.3-astra";
+    process.env.CUSTOM_MODELS = "-all,gpt-6.3-astra@OpenAI=GPT-6.3 Astra";
+    delete process.env.WEBUI_ALLOWED_MODELS;
+    process.env.OPENAI_REASONING_MODE="pro";
+    delete process.env.OPENAI_RESPONSES_DISABLED_FEATURES;
+    const initial=buildPublicAppConfig();
+    expect(initial.defaults.reasoningMode).toBe("standard");
+    expect(initial.configuredReasoningMode).toBe("pro");
+    expect(initial.allowedModels).toEqual(["gpt-6.3-astra@OpenAI"]);
+    process.env.OPENAI_RESPONSES_DISABLED_FEATURES="gpt-6.3-astra=configuration_update";
+    const result=buildPublicAppConfig();
+    expect(result.configHash).not.toEqual(initial.configHash);
+    expect(result.openaiDisabledFeatures).toEqual({"gpt-6.3-astra":["configuration_update"]});
+    process.env.OPENAI_RESPONSES_DISABLED_FEATURES="bad-value";
+    expect(()=>buildPublicAppConfig()).toThrow("OPENAI_RESPONSES_DISABLED_FEATURES");
+  });
   test("publishes multiline custom instructions and deployment budgets in the config hash", () => {
     delete process.env.DEFAULT_CUSTOM_INSTRUCTIONS;
     delete process.env.OPENAI_CONTEXT_BUDGET_TOKENS;
@@ -757,6 +777,78 @@ describe("OpenAI Responses config", () => {
     expect(config.openaiPromptCacheKey).toBeUndefined();
   });
 
+  test.each([
+    {
+      selected: "gpt-6.3-astra",
+      configured: "",
+      expected: "medium",
+      budget: 20_000,
+    },
+    {
+      selected: "gpt-6.2-sol",
+      configured: "",
+      expected: "medium",
+      budget: 20_000,
+    },
+    {
+      selected: "gpt-6.3-astra",
+      configured: "low",
+      expected: "low",
+      budget: 10_000,
+    },
+    {
+      selected: "gpt-6.3-astra",
+      configured: "gpt-6-luna=max;gpt-6.3-astra=high",
+      expected: "high",
+      budget: 30_000,
+    },
+    { selected: "gpt-6-luna", configured: "", expected: "low", budget: 10_000 },
+  ])(
+    "uses the allowed default $selected with effort setting '$configured' consistently",
+    ({ selected, configured, expected, budget }) => {
+      process.env.DEFAULT_MODEL =
+        selected === "gpt-6-luna" ? "gpt-6.3-astra" : "gpt-6-luna";
+      process.env.CUSTOM_MODELS = "-all," + selected + "@openai";
+      delete process.env.WEBUI_ALLOWED_MODELS;
+      delete process.env.OPENAI_MAX_OUTPUT_TOKENS;
+      delete process.env.WEBUI_LOCKED_FIELDS;
+      if (configured) process.env.OPENAI_REASONING_EFFORT = configured;
+      else delete process.env.OPENAI_REASONING_EFFORT;
+      const publicConfig = buildPublicAppConfig();
+      const effective = {
+        model: selected,
+        reasoningEffort: expected,
+        max_output_tokens: budget,
+      };
+      expect(publicConfig.defaults).toMatchObject(effective);
+      expect(publicConfig.forced.reasoningEffort).toBeUndefined();
+      expect(publicConfig.legacy.openaiReasoningEffort).toBe(expected);
+      expect(resolveServerModelConfig(publicConfig.legacy)).toMatchObject(
+        effective,
+      );
+      expect(
+        buildOpenAIModelTestRequest(selected, getServerSideConfig()).reasoning
+          ?.effort,
+      ).toBe(expected);
+      const previousState = useAppConfig.getState();
+      try {
+        useAppConfig.setState({ serverConfigSnapshot: publicConfig });
+        useAppConfig.getState().reset();
+        const restored = useAppConfig.getState().modelConfig;
+        expect(restored).toMatchObject(effective);
+        expect(
+          resolveSummaryRequestConfig({
+            targetModelConfig: restored,
+            fallbackModelConfig: restored,
+            publicConfig,
+          }),
+        ).toMatchObject(effective);
+      } finally {
+        useAppConfig.setState(previousState);
+      }
+    },
+  );
+
   test("publishes configured GPT-5.6 capability defaults without secrets", () => {
     process.env.CUSTOM_MODELS = "-all,gpt-5.6-terra@openai";
     process.env.DEFAULT_MODEL = "gpt-5.6-terra";
@@ -797,8 +889,9 @@ describe("OpenAI Responses config", () => {
     ["gpt-6.2-sol", "auto"],
     ["gpt-6.2-astra-2026-12-10", "auto"],
     ["gpt-6.1-sol", "all_turns"],
-    ["gpt-6.1-terra", "all_turns"],
-    ["gpt-6-luna", "all_turns"],
+    ["gpt-6.1-terra", "auto"],
+    ["gpt-6-luna", "auto"],
+    ["gpt-6.3-astra", "auto"],
   ])(
     "adapts the deployment context for default model %s",
     (model, expected) => {

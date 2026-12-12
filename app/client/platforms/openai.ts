@@ -27,8 +27,7 @@ import {
 import { cloudflareAIGatewayUrl } from "@/app/utils/cloudflare";
 import {
   shouldUseOpenAIResponses,
-  shouldRequireOpenAIResponsesWebSearch,
-  shouldEnableOpenAIResponsesWebSearch,
+  getOpenAIWebSearchMode,
   supportsOpenAIResponsesFunctionTools,
   supportsOpenAIResponsesStreaming,
   supportsOpenAIResponsesWebSearch,
@@ -37,6 +36,7 @@ import {
 } from "@/app/utils/openai-responses";
 import {
   prepareOpenAIResponsesRequest,
+  type OpenAIHistoryPlan,
   finishOpenAIContinuation,
   ResponsesRequestPayload,
 } from "./openai-responses-builder";
@@ -84,6 +84,10 @@ import {
   estimateOpenAIContextTokens,
   measureOpenAIReasoningTokens,
 } from "@/app/utils/context-budget";
+import {
+  assertOpenAIRequestSize,
+  OPENAI_RESPONSE_ROUND_TIMEOUT_MS,
+} from "@/app/utils/openai-transport";
 import { mergeLLMRequestConfig } from "../request-config";
 import {
   OPENAI_IMAGE_REQUEST_TIMEOUT_MS,
@@ -341,6 +345,11 @@ export class ChatGPTApi implements LLMApi {
     }
     let responsesFunctionTools: ResponsesFunctionTool[] = [];
     let responsesFunctionExecutors: Record<string, PluginFunctionExecutor> = {};
+    const allowTools =
+      options.allowTools === true &&
+      options.openaiPurpose !== "summary" &&
+      options.openaiPurpose !== "title" &&
+      !options.openaiResponsesRecoveryPending;
     const supportsFunctionTools =
       useResponses &&
       supportsOpenAIResponsesFunctionTools({
@@ -355,20 +364,18 @@ export class ChatGPTApi implements LLMApi {
       options.onError?.(new Error(Locale.Error.NonStreamingTools));
       return;
     }
-    if (supportsFunctionTools && options.allowTools === true) {
+    if (supportsFunctionTools && allowTools) {
       try {
-        if (!options.openaiResponsesRecoveryPending) {
-          const [pluginTools, pluginExecutors] = usePluginStore
-            .getState()
-            .getAsTools(options.pluginIds ?? []);
-          if (Array.isArray(pluginTools) && pluginTools.length > 0) {
-            const adapted = adaptPluginToolsForResponses(
-              pluginTools,
-              pluginExecutors as Record<string, PluginFunctionExecutor>,
-            );
-            responsesFunctionTools = adapted.tools;
-            responsesFunctionExecutors = adapted.executors;
-          }
+        const [pluginTools, pluginExecutors] = usePluginStore
+          .getState()
+          .getAsTools(options.pluginIds ?? []);
+        if (Array.isArray(pluginTools) && pluginTools.length > 0) {
+          const adapted = adaptPluginToolsForResponses(
+            pluginTools,
+            pluginExecutors as Record<string, PluginFunctionExecutor>,
+          );
+          responsesFunctionTools = adapted.tools;
+          responsesFunctionExecutors = adapted.executors;
         }
         if (!effectiveStream && responsesFunctionTools.length > 0) {
           throw new Error(Locale.Error.NonStreamingTools);
@@ -380,9 +387,7 @@ export class ChatGPTApi implements LLMApi {
         return;
       }
     }
-    let preparedResponses:
-      | ReturnType<typeof prepareOpenAIResponsesRequest>
-      | undefined;
+    let preparedResponses: OpenAIHistoryPlan | undefined;
     let requestPayload:
       | AzureChatRequestPayload
       | ResponsesRequestPayload
@@ -445,23 +450,22 @@ export class ChatGPTApi implements LLMApi {
           supportsOpenAIResponsesWebSearch({
             model: modelConfig.model,
             providerName: modelConfig.providerName || ServiceProvider.OpenAI,
-          }) && options.allowTools === true;
+          }) && allowTools;
         const latestUserText =
+          options.openaiSearchInput ??
           messages.reduce<string | undefined>(
             (latest, message) =>
               message.role === "user"
                 ? getMessageTextContent(message as any)
                 : latest,
             undefined,
-          ) ?? "";
-        const shouldEnableWebSearch =
-          enableWebSearch &&
-          shouldEnableOpenAIResponsesWebSearch(latestUserText);
+          ) ??
+          "";
         const webSearchMode =
-          shouldEnableWebSearch &&
-          shouldRequireOpenAIResponsesWebSearch(latestUserText)
-            ? "required"
+          enableWebSearch && !options.openaiResponsesRecoveryPending
+            ? getOpenAIWebSearchMode(latestUserText)
             : undefined;
+        const shouldEnableWebSearch = !!webSearchMode;
         if (webSearchMode === "required") {
           responsesFunctionTools = [];
           responsesFunctionExecutors = {};
@@ -469,6 +473,8 @@ export class ChatGPTApi implements LLMApi {
 
         preparedResponses = prepareOpenAIResponsesRequest({
           historyScope: options.openaiHistoryScope,
+          disabledFeatures:
+            accessStore.serverConfigSnapshot?.openaiDisabledFeatures,
           effortLocked: accessStore.lockedFields?.includes("reasoningEffort"),
           contextBudget: options.openaiContextBudget,
           messages,
@@ -565,7 +571,7 @@ export class ChatGPTApi implements LLMApi {
                 headers,
                 payload,
                 controller,
-                timeoutMs: OPENAI_RESPONSES_TIMEOUT_MS,
+                timeoutMs: OPENAI_RESPONSE_ROUND_TIMEOUT_MS,
                 onUpdate: options.onUpdate,
               }),
             callbacks: options,
@@ -747,8 +753,10 @@ export class ChatGPTApi implements LLMApi {
             )
           : 0;
         // make a fetch request
+        if (useResponses && typeof chatPayload.body === "string")
+          assertOpenAIRequestSize(chatPayload.body);
         const requestTimeoutMs = useResponses
-          ? OPENAI_RESPONSES_TIMEOUT_MS
+          ? OPENAI_RESPONSE_ROUND_TIMEOUT_MS
           : isImageGeneration
           ? OPENAI_IMAGE_REQUEST_TIMEOUT_MS
           : REQUEST_TIMEOUT_MS;
@@ -794,6 +802,10 @@ export class ChatGPTApi implements LLMApi {
             !parsedResponseBody.isJson ||
             hasUpstreamErrorPayload(resJson))
         ) {
+          if (useResponses && resJson?.code === "upstream_timeout")
+            throw new Error(Locale.Error.OpenAIResponseTimeout);
+          if (useResponses && resJson?.code === "request_too_large")
+            throw new Error(Locale.Error.OpenAIRequestTooLarge);
           const errorPayload = resJson ?? {
             message: parsedResponseBody.text as string,
           };
@@ -815,7 +827,10 @@ export class ChatGPTApi implements LLMApi {
               }),
           );
         }
-        if (useResponses && resJson?.status === "incomplete") {
+        if (
+          useResponses &&
+          ["incomplete", "failed", "cancelled"].includes(resJson?.status)
+        ) {
           throw new Error(
             getPublicUpstreamErrorMessage({
               fallback: Locale.Error.RequestFailed(),
@@ -842,7 +857,7 @@ export class ChatGPTApi implements LLMApi {
         });
         if (
           !isImageGeneration &&
-          (typeof message !== "string" || message.length === 0)
+          (typeof message !== "string" || !message.trim())
         ) {
           throw new Error(Locale.Error.RequestFailed());
         }

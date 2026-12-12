@@ -13,7 +13,12 @@ jest.mock("../app/client/api", () => ({
   ClientApi: jest.fn(),
 }));
 
-import { buildOpenAIResponsesPayload } from "../app/client/platforms/openai-responses-builder";
+import {
+  buildOpenAIResponsesPayload,
+  finishOpenAIContinuation,
+  prepareOpenAIResponsesRequest,
+} from "../app/client/platforms/openai-responses-builder";
+import { openAIHistoryScope } from "../app/utils/openai-history";
 import { getClientApi } from "../app/client/api";
 import { ServiceProvider } from "../app/constant";
 import { useChatStore } from "../app/store/chat";
@@ -79,13 +84,7 @@ function asciiTextWithEstimatedTokens(tokenCount: number, character = "x") {
   return character.repeat(Math.ceil(tokenCount * 4));
 }
 
-const TOOL_MODELS = [
-  "gpt-5.6-terra",
-  "gpt-6-astra",
-  "gpt-6-sol",
-  "gpt-6-luna",
-  "gpt-6.1-sol",
-];
+const TOOL_MODELS = ["gpt-5.6-terra", "gpt-6.1-sol"];
 
 describe.each(TOOL_MODELS)("%s all_turns history", (model) => {
   beforeEach(async () => {
@@ -248,6 +247,22 @@ describe.each(TOOL_MODELS)("%s all_turns history", (model) => {
       },
     ] as any;
 
+    if (model === "gpt-6.1-sol") {
+      const { continuation } = prepareOpenAIResponsesRequest({
+        messages: [session.messages[0]],
+        modelConfig: session.mask.modelConfig,
+        historyScope: openAIHistoryScope(session.id, 0, 0),
+        enableWebSearch: false,
+        truncation: "disabled",
+        store: false,
+      });
+      const answer = session.messages[1];
+      answer.openaiContinuation = finishOpenAIContinuation(
+        continuation!,
+        answer.content,
+        answer,
+      );
+    }
     const recent = await useChatStore
       .getState()
       .getMessagesWithMemory({ session });
@@ -401,7 +416,7 @@ describe.each(TOOL_MODELS)("%s all_turns history", (model) => {
   });
 
   test.each(["auto", "current_turn", "all_turns"] as const)(
-    "retains the error user turn paired with a replayable tool trace in %s context",
+    "retains only the required tool result with a zero history count in %s context",
     async (reasoningContext) => {
       useAppConfig.setState({
         modelConfig: {
@@ -461,7 +476,7 @@ describe.each(TOOL_MODELS)("%s all_turns history", (model) => {
       const recent = await useChatStore
         .getState()
         .getMessagesWithMemory({ session });
-      expect(recent.map((item) => item.role)).toEqual(["user", "assistant"]);
+      expect(recent.map((item) => item.role)).toEqual(["assistant"]);
 
       for (const store of [false, true]) {
         const payload = buildOpenAIResponsesPayload({
@@ -472,10 +487,14 @@ describe.each(TOOL_MODELS)("%s all_turns history", (model) => {
         expect(payload.previous_response_id).toBeUndefined();
         expect(payload.input).toEqual([
           {
-            role: "user",
-            content: [{ type: "input_text", text: "run side effect" }],
+            role: "assistant",
+            content: [
+              {
+                type: "output_text",
+                text: expect.stringContaining("completed"),
+              },
+            ],
           },
-          ...trace,
           {
             role: "user",
             content: [{ type: "input_text", text: "continue safely" }],
@@ -620,10 +639,8 @@ describe.each(TOOL_MODELS)("%s all_turns history", (model) => {
       .getState()
       .getMessagesWithMemory({ session });
     expect(pendingHistory.map((item) => item.content)).toEqual([
-      "first side effect",
-      expect.any(String),
-      "second side effect",
-      expect.any(String),
+      expect.stringContaining("completed_first"),
+      expect.stringContaining("completed_second"),
     ]);
     const recoveryPayload = buildOpenAIResponsesPayload({
       messages: [
@@ -637,21 +654,19 @@ describe.each(TOOL_MODELS)("%s all_turns history", (model) => {
       recoveryPayload.input.filter(
         (item: any) => item.type === "function_call",
       ),
-    ).toEqual([firstTrace[0], secondTrace[0]]);
+    ).toHaveLength(0);
     expect(
       recoveryPayload.input.filter(
         (item: any) => item.type === "function_call_output",
       ),
-    ).toEqual([firstTrace[1], secondTrace[1]]);
+    ).toHaveLength(0);
 
     await useChatStore.getState().onUserInput("finish recovery");
 
     const thirdRequestMessages = chat.mock.calls[2][0].messages;
     expect(thirdRequestMessages.map((item: any) => item.content)).toEqual([
-      "first side effect",
-      expect.any(String),
-      "second side effect",
-      expect.any(String),
+      expect.stringContaining("completed_first"),
+      expect.stringContaining("completed_second"),
       "finish recovery",
     ]);
     expect(
@@ -699,12 +714,13 @@ describe("Responses family recovery and stable default instructions", () => {
   });
 
   test.each([
-    ["gpt-5.6-terra", false],
-    ["gpt-6-luna", true],
-    ["gpt-6-luna-2026-09-22", true],
+    "gpt-5.6-terra",
+    "gpt-6-luna",
+    "gpt-6-luna-2026-09-22",
+    "gpt-6.3-astra",
   ] as const)(
-    "isolates %s pending recovery while allowing only compatible traces to block tools",
-    async (previousModel, compatible) => {
+    "blocks duplicate calls and consumes %s recovery across model changes",
+    async (previousModel) => {
       const session = useChatStore.getState().ensureCurrentSessionSaved();
       const trace = recoveryTrace("previous_family");
       session.messages = [
@@ -745,37 +761,30 @@ describe("Responses family recovery and stable default instructions", () => {
 
         expect(chat).toHaveBeenCalledTimes(1);
         const request = chat.mock.calls[0][0];
-        expect(request.allowTools).toBe(true);
+        expect(request.allowTools).toBe(false);
         expect(request.pluginIds).toEqual(["notes-plugin"]);
-        expect(request.openaiResponsesRecoveryPending).toBe(compatible);
+        expect(request.openaiResponsesRecoveryPending).toBe(true);
         expect(request.messages.map((item: any) => item.content)).toEqual([
-          "previous tool action",
-          "continuation interrupted",
+          expect.stringContaining("completed_previous_family"),
           "continue with Luna",
         ]);
-        expect(session.messages[1].openaiResponsesRecoveryPending).toBe(
-          !compatible,
-        );
+        expect(session.messages[1].openaiResponsesRecoveryPending).toBe(false);
 
         const payload = buildOpenAIResponsesPayload({
           messages: request.messages,
           modelConfig: session.mask.modelConfig,
           store: false,
         }) as any;
-        if (compatible) {
-          expect(payload.input).toEqual(expect.arrayContaining(trace));
-        } else {
-          expect(
-            payload.input.some((item: any) =>
-              ["function_call", "function_call_output", "reasoning"].includes(
-                item.type,
-              ),
+        expect(
+          payload.input.some((item: any) =>
+            ["function_call", "function_call_output", "reasoning"].includes(
+              item.type,
             ),
-          ).toBe(false);
-          expect(JSON.stringify(payload.input)).toContain(
-            "completed_previous_family",
-          );
-        }
+          ),
+        ).toBe(false);
+        expect(JSON.stringify(payload.input)).toContain(
+          "completed_previous_family",
+        );
       } finally {
         consoleLogSpy.mockRestore();
       }
@@ -812,6 +821,31 @@ describe("Responses family recovery and stable default instructions", () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  test("a successful recovery cannot unpin another result synced while waiting", async () => {
+    const session = useChatStore.getState().ensureCurrentSessionSaved();
+    const pending = {
+      ...message(1, "assistant"),
+      openaiResponsesRecoveryPending: true,
+      openaiResponseStored: false,
+      openaiResponsesOutput: recoveryTrace("first"),
+    };
+    session.messages = [pending];
+    const chat = jest.fn();
+    (getClientApi as jest.Mock).mockReturnValue({ llm: { chat } });
+    await useChatStore.getState().onUserInput("recover");
+    session.messages[0].openaiResponsesOutput = recoveryTrace("replacement");
+    chat.mock.calls[0][0].onFinish("Done", undefined, {
+      openaiResponsesOutput: [
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Done" }],
+        },
+      ],
+    });
+    expect(session.messages[0].openaiResponsesRecoveryPending).toBe(true);
   });
 
   test("preserves the full changing time in a user-supplied input template", async () => {

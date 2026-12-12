@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSideConfig } from "../config/server";
+import { resolvePublicModelDefaults } from "../config/public";
 import { OPENAI_BASE_URL, OpenaiPath, ServiceProvider } from "../constant";
 import { cloudflareAIGatewayUrl } from "../utils/cloudflare";
 import { getModelProvider, isModelAvailableInServer } from "../utils/model";
@@ -10,9 +11,20 @@ import {
 import {
   enforceLockedOpenAIResponsesPolicy,
   OpenAIConfigurationUpdateError,
+  OpenAIUnsupportedParameterError,
 } from "./openai-responses-policy";
 import { resolveLockedFields } from "../utils/public-app-config";
-import { OpenAIResponsesUnsupportedContextError } from "../utils/openai-responses";
+import {
+  isGpt56Model,
+  isGpt6Model,
+  normalizeReasoningEffortModelKey,
+  OpenAIResponsesUnsupportedContextError,
+} from "../utils/openai-responses";
+import {
+  assertOpenAIRequestSize,
+  OpenAIRequestSizeError,
+  OPENAI_RESPONSE_UPSTREAM_TIMEOUT_MS,
+} from "../utils/openai-transport";
 import {
   isGptImageFlare,
   normalizeOpenAIImageRequestParameters,
@@ -21,6 +33,73 @@ import {
 
 const serverConfig = getServerSideConfig();
 const OPENAI_PROXY_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
+const TIMEOUT_ERROR = {
+  code: "upstream_timeout",
+  message: "OpenAI Responses request timed out",
+};
+
+// Fetch resolves at the headers. Keep the deadline and downstream disconnect
+// listener alive until the last byte has been read or the stream is cancelled.
+function monitorResponsesBody(
+  body: ReadableStream<Uint8Array>,
+  upstream: AbortController,
+  isSse: boolean,
+  cleanup: () => void,
+) {
+  const reader = body.getReader();
+  let finished = false;
+  let stream: ReadableStreamDefaultController<Uint8Array>;
+  const finish = () => {
+    finished = true;
+    upstream.signal.removeEventListener("abort", onAbort);
+    cleanup();
+  };
+  const onAbort = () => {
+    finish();
+    const reason = upstream.signal.reason;
+    if (isSse && reason?.name === "TimeoutError") {
+      // HTTP headers have already been committed. Send a terminal SSE error
+      // instead of a normal close that could look like a successful answer.
+      const data = JSON.stringify({ type: "error", ...TIMEOUT_ERROR });
+      stream.enqueue(new TextEncoder().encode(`\n\ndata: ${data}\n\n`));
+      stream.close();
+    } else {
+      stream.error(reason);
+    }
+    void reader.cancel().catch(() => {
+      console.warn("[OpenAI] failed to close the upstream response");
+    });
+  };
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      stream = controller;
+      upstream.signal.addEventListener("abort", onAbort, { once: true });
+      if (upstream.signal.aborted) onAbort();
+    },
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (finished) return;
+        if (done) {
+          finish();
+          controller.close();
+        } else {
+          controller.enqueue(value);
+        }
+      } catch {
+        if (finished) return;
+        finish();
+        controller.error(new Error("OpenAI upstream response interrupted"));
+      }
+    },
+    cancel() {
+      if (finished) return;
+      finish();
+      upstream.abort();
+      return reader.cancel();
+    },
+  });
+}
 
 function isOpenAIImagePath(path: string) {
   return path === OpenaiPath.ImagePath || path === OpenaiPath.ImageEditPath;
@@ -99,18 +178,9 @@ export async function requestOpenai(req: NextRequest) {
     baseUrl = baseUrl.slice(0, -1);
   }
 
-  console.log("[Proxy] ", path);
-  console.log("[Base Url]", baseUrl);
-
-  const timeoutId = setTimeout(() => {
-    controller.abort(
-      new Error(
-        `OpenAI proxy request timed out after ${Math.round(
-          OPENAI_PROXY_REQUEST_TIMEOUT_MS / 1000,
-        )} seconds`,
-      ),
-    );
-  }, OPENAI_PROXY_REQUEST_TIMEOUT_MS);
+  const isResponses = path === OpenaiPath.ResponsesPath;
+  let modelFamily: string | undefined;
+  const started = Date.now();
 
   if (isAzure) {
     const azureApiVersion =
@@ -144,7 +214,6 @@ export async function requestOpenai(req: NextRequest) {
           }
         });
       if (realDeployName) {
-        console.log("[Replace with DeployId", realDeployName);
         path = path.replaceAll(modelName, realDeployName);
       }
     }
@@ -155,7 +224,6 @@ export async function requestOpenai(req: NextRequest) {
     baseUrl.toLowerCase().endsWith(`/${OpenaiPath.ResponsesPath}`)
       ? cloudflareAIGatewayUrl(baseUrl)
       : cloudflareAIGatewayUrl(`${baseUrl}/${path}`);
-  console.log("fetchUrl", fetchUrl);
   const fetchHeaders: Record<string, string> = {
     "Content-Type": isMultipartRequest
       ? requestContentType
@@ -186,6 +254,7 @@ export async function requestOpenai(req: NextRequest) {
     try {
       let requestModel = "";
       if (isMultipartRequest) {
+        if (isResponses) throw new SyntaxError("Expected a JSON request");
         const formData = await req.formData();
         requestModel = String(formData.get("model") ?? "");
         if (isOpenAIImagePath(path) && isGptImageFlare(requestModel)) {
@@ -204,6 +273,7 @@ export async function requestOpenai(req: NextRequest) {
         delete fetchHeaders["Content-Type"];
       } else {
         const clonedBody = await req.text();
+        if (isResponses) assertOpenAIRequestSize(clonedBody);
         fetchOptions.body = clonedBody;
 
         let jsonBody = JSON.parse(clonedBody) as Record<string, unknown>;
@@ -229,14 +299,21 @@ export async function requestOpenai(req: NextRequest) {
               "OpenAI Responses body must be a JSON object",
             );
           }
+          const lockedFields = resolveLockedFields({
+            webuiLockedFields: serverConfig.webuiLockedFields,
+            hasForcedMaxOutputTokens:
+              typeof serverConfig.openaiMaxOutputTokens === "number",
+          });
           jsonBody = enforceLockedOpenAIResponsesPolicy(jsonBody, {
-            lockedFields: resolveLockedFields({
-              webuiLockedFields: serverConfig.webuiLockedFields,
-              hasForcedMaxOutputTokens:
-                typeof serverConfig.openaiMaxOutputTokens === "number",
-            }),
+            lockedFields,
+            reasoningEffort:
+              lockedFields.includes("reasoningEffort") &&
+              typeof jsonBody.model === "string" &&
+              isGpt56Model(jsonBody.model)
+                ? resolvePublicModelDefaults(serverConfig).reasoningEffort
+                : undefined,
             temperature: serverConfig.defaultTemperature,
-            reasoningEffort: serverConfig.openaiReasoningEffort,
+            disabledFeatures: serverConfig.openaiDisabledFeatures,
             reasoningEffortDefaults: serverConfig.openaiReasoningEffortDefaults,
             textVerbosity: serverConfig.openaiTextVerbosity,
             maxOutputTokens: serverConfig.openaiMaxOutputTokens,
@@ -251,11 +328,15 @@ export async function requestOpenai(req: NextRequest) {
           try {
             jsonBody = await applyOpenAISafetyIdentifier(req, jsonBody);
             fetchOptions.body = JSON.stringify(jsonBody);
-          } catch (error) {
-            console.error("[OpenAI] safety identifier injection failed", error);
+          } catch {
+            console.error("[OpenAI] safety identifier injection failed");
           }
         }
+        if (isResponses && typeof fetchOptions.body === "string")
+          assertOpenAIRequestSize(fetchOptions.body);
         requestModel = typeof jsonBody.model === "string" ? jsonBody.model : "";
+        if (isResponses && isGpt6Model(requestModel))
+          modelFamily = normalizeReasoningEffortModelKey(requestModel);
       }
 
       if (
@@ -266,7 +347,6 @@ export async function requestOpenai(req: NextRequest) {
           (isAzure ? ServiceProvider.Azure : ServiceProvider.OpenAI) as string,
         )
       ) {
-        clearTimeout(timeoutId);
         return NextResponse.json(
           {
             error: true,
@@ -278,13 +358,27 @@ export async function requestOpenai(req: NextRequest) {
         );
       }
     } catch (e) {
-      console.error("[OpenAI] request body preprocessing failed", e);
-      clearTimeout(timeoutId);
+      if (e instanceof OpenAIRequestSizeError) {
+        return NextResponse.json(
+          { error: true, code: "request_too_large", message: e.message },
+          { status: 413 },
+        );
+      }
+      console.error("[OpenAI] request body preprocessing failed", {
+        category:
+          e instanceof OpenAIUnsupportedParameterError ||
+          e instanceof OpenAIConfigurationUpdateError ||
+          e instanceof OpenAIResponsesUnsupportedContextError
+            ? e.name
+            : "invalid_body",
+        status: 400,
+      });
       return NextResponse.json(
         {
           error: true,
           message:
             e instanceof OpenAIResponsesUnsupportedContextError ||
+            e instanceof OpenAIUnsupportedParameterError ||
             e instanceof OpenAIConfigurationUpdateError
               ? e.message
               : "Invalid request body",
@@ -294,19 +388,43 @@ export async function requestOpenai(req: NextRequest) {
     }
   }
 
+  const timeoutId = setTimeout(
+    () => {
+      if (isResponses)
+        console.warn("[OpenAI] Responses", {
+          modelFamily,
+          category: TIMEOUT_ERROR.code,
+          elapsedMs: Date.now() - started,
+        });
+      const error = new Error(TIMEOUT_ERROR.message);
+      error.name = "TimeoutError";
+      controller.abort(error);
+    },
+    isResponses
+      ? OPENAI_RESPONSE_UPSTREAM_TIMEOUT_MS
+      : OPENAI_PROXY_REQUEST_TIMEOUT_MS,
+  );
+  const disconnect = () => controller.abort();
+  const cleanup = () => {
+    clearTimeout(timeoutId);
+    if (isResponses) req.signal?.removeEventListener("abort", disconnect);
+  };
+  let streaming = false;
   try {
-    const res = await fetch(fetchUrl, fetchOptions);
-
-    // Extract the OpenAI-Organization header from the response
-    const openaiOrganizationHeader = res.headers.get("OpenAI-Organization");
-
-    // Check if serverConfig.openaiOrgId is defined and not an empty string
-    if (serverConfig.openaiOrgId && serverConfig.openaiOrgId.trim() !== "") {
-      // If openaiOrganizationHeader is present, log it; otherwise, log that the header is not present
-      console.log("[Org ID]", openaiOrganizationHeader);
-    } else {
-      console.log("[Org ID] is not set up.");
+    if (isResponses) {
+      req.signal?.addEventListener("abort", disconnect, { once: true });
+      if (req.signal?.aborted) {
+        disconnect();
+        throw controller.signal.reason;
+      }
     }
+    const res = await fetch(fetchUrl, fetchOptions);
+    if (isResponses)
+      console.info("[OpenAI] Responses", {
+        modelFamily: modelFamily ?? "other",
+        status: res.status,
+        headersMs: Date.now() - started,
+      });
 
     // to prevent browser prompt for credentials
     const newHeaders = new Headers(res.headers);
@@ -326,12 +444,39 @@ export async function requestOpenai(req: NextRequest) {
     // The browser will try to decode the response with brotli and fail
     newHeaders.delete("content-encoding");
 
-    return new Response(res.body, {
+    const responseInit = {
       status: res.status,
       statusText: res.statusText,
       headers: newHeaders,
-    });
+    };
+    if (isResponses && res.body && typeof res.body.getReader === "function") {
+      newHeaders.delete("content-length");
+      const isSse =
+        newHeaders.get("content-type")?.includes("text/event-stream") ?? false;
+      const body = monitorResponsesBody(res.body, controller, isSse, cleanup);
+      if (isSse) {
+        const response = new Response(body, responseInit);
+        streaming = true;
+        return response;
+      }
+      // Non-streaming Responses can still return a real HTTP 504 before
+      // headers are sent, including when the upstream stalls mid-JSON.
+      return new Response(await new Response(body).arrayBuffer(), responseInit);
+    }
+    return new Response(res.body, responseInit);
+  } catch (error) {
+    if (!isResponses || !controller.signal.aborted) throw error;
+    if (controller.signal.reason?.name === "TimeoutError") {
+      return NextResponse.json(
+        { error: true, ...TIMEOUT_ERROR },
+        { status: 504 },
+      );
+    }
+    return NextResponse.json(
+      { error: true, message: "Request cancelled" },
+      { status: 499 },
+    );
   } finally {
-    clearTimeout(timeoutId);
+    if (!streaming) cleanup();
   }
 }

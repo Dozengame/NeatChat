@@ -7,6 +7,11 @@ jest.mock("../app/client/api", () => ({
 }));
 
 import { getClientApi } from "../app/client/api";
+import {
+  finishOpenAIContinuation,
+  prepareOpenAIResponsesRequest,
+} from "../app/client/platforms/openai-responses-builder";
+import { openAIHistoryScope } from "../app/utils/openai-history";
 import type { ChatOptions } from "../app/client/types";
 import { DEFAULT_CONFIG, useAppConfig } from "../app/store/config";
 import {
@@ -14,7 +19,10 @@ import {
   type ChatMessage,
   type ChatSession,
 } from "../app/store/chat";
-import { estimateHistoryMessage } from "../app/utils/rolling-history";
+import {
+  estimateHistoryMessage,
+  summarySourceHash,
+} from "../app/utils/rolling-history";
 import { measureOpenAIReasoningTokens } from "../app/utils/context-budget";
 import Locale from "../app/locales";
 
@@ -26,6 +34,7 @@ const models = [
   "gpt-6.1-terra",
   "gpt-6.2-sol",
   "gpt-6.2-astra",
+  "gpt-6.3-astra",
 ];
 const provider = getClientApi as jest.Mock;
 
@@ -53,6 +62,30 @@ function estimate(session: ChatSession) {
     (n, message) => n + estimateHistoryMessage(message),
     0,
   );
+}
+
+function mcpChain(question: string): ChatMessage[] {
+  return [question, "call 1", "result 1", "call 2", "result 2", "final"].map(
+    (content, index) => ({
+      id: "mcp-" + index,
+      role: index % 2 ? "assistant" : "user",
+      isMcpResponse: index === 2 || index === 4,
+      content,
+      date: "",
+    }),
+  );
+}
+
+function receiptFor(session: ChatSession, index: number) {
+  return prepareOpenAIResponsesRequest({
+    messages: session.messages.slice(0, index),
+    historyScope: openAIHistoryScope(session.id, 0, 0),
+    modelConfig: session.mask.modelConfig,
+    enableWebSearch: false,
+    store: session.mask.modelConfig.store,
+    truncation: "disabled",
+    contextBudget: session.mask.modelConfig.contextBudgetTokens,
+  }).continuation!;
 }
 
 function requestCapture() {
@@ -114,27 +147,31 @@ test.each(["gpt-6-luna", "gpt-6.2-sol"])(
           content: [{ type: "output_text", text: "OK" }],
         },
       ];
-      session.messages.push(
-        { id: "u" + i, role: "user", content: "Reply OK.", date: "" },
-        {
-          id: "a" + i,
-          role: "assistant",
-          model,
-          content: "OK",
-          date: "",
-          openaiResponsesOutput: output,
-          openaiContinuation: {
-            prefix: "fixture-" + i,
-            baseEffort: "xhigh",
-            effort: "xhigh",
-            contextTokens: 856,
-            reasoningTokenCounts: measureOpenAIReasoningTokens(output, {
-              output_tokens: measured + 3,
-              output_tokens_details: { reasoning_tokens: measured },
-            }),
-          },
-        } as ChatMessage,
+      session.messages.push({
+        id: "u" + i,
+        role: "user",
+        content: "Reply OK.",
+        date: "",
+      });
+      const message: ChatMessage = {
+        id: "a" + i,
+        role: "assistant",
+        model,
+        content: "OK",
+        date: "",
+        openaiResponsesOutput: output,
+      } as ChatMessage;
+      message.openaiContinuation = finishOpenAIContinuation(
+        receiptFor(session, session.messages.length),
+        message.content,
+        message,
+        856,
+        measureOpenAIReasoningTokens(output, {
+          output_tokens: measured + 3,
+          output_tokens_details: { reasoning_tokens: measured },
+        }),
       );
+      session.messages.push(message);
       await store.summarizeSession(false, session);
       expect(await store.getMessagesWithMemory({ session })).toEqual(
         session.messages,
@@ -367,6 +404,162 @@ test("a model switch budgets the closed tool result without charging old encrypt
     await useChatStore.getState().getMessagesWithMemory({ session }),
   ).toEqual(session.messages);
   expect(provider).not.toHaveBeenCalled();
+});
+
+test.each(["gpt-6-luna", "gpt-6.3-astra"])(
+  "%s retains pending results when an unverified cipher cannot actually replay",
+  async (model) => {
+    const session = fixture(model, 1, 4);
+    const [user, answer] = session.messages;
+    user.isError = answer.isError = true;
+    answer.openaiResponsesRecoveryPending = true;
+    answer.model = "gpt-6-luna";
+    answer.openaiResponsesOutput = [
+      { type: "reasoning", encrypted_content: "X".repeat(20000) },
+      { type: "function_call", name: "lookup", call_id: "a", arguments: "{}" },
+      {
+        type: "function_call_output",
+        call_id: "a",
+        output: "already executed",
+      },
+    ];
+    session.messages.push(
+      { id: "u", role: "user", date: "", content: "query" },
+      { id: "b", role: "assistant", date: "", content: "B".repeat(80000) },
+    );
+    const recent = await useChatStore
+      .getState()
+      .getMessagesWithMemory({ session });
+    expect(recent).toEqual([user, answer]);
+    expect(provider).not.toHaveBeenCalled();
+    expect(session.lastSummarizeIndex).toBe(0);
+    const { payload } = prepareOpenAIResponsesRequest({
+      messages: recent,
+      modelConfig: session.mask.modelConfig,
+      historyScope: openAIHistoryScope(session.id, 0, 0),
+    });
+    expect(JSON.stringify(payload)).toContain("already executed");
+    expect(JSON.stringify(payload)).not.toContain('encrypted_content":');
+  },
+);
+
+test("uses metered retained input for a verified stored continuation and discards it on edit", async () => {
+  const session = fixture("gpt-6.3-astra", 1, 12);
+  session.mask.modelConfig.store = true;
+  session.mask.modelConfig.sendMemory = false;
+  const answer = session.messages[1];
+  answer.model = "gpt-6.3-astra";
+  answer.openaiResponseId = "stored";
+  answer.openaiResponseStored = true;
+  answer.openaiContinuation = finishOpenAIContinuation(
+    receiptFor(session, 1),
+    answer.content,
+    answer,
+    18000,
+  );
+  const prepare = () =>
+    useChatStore.getState().getMessagesWithMemory({ session });
+  expect(await prepare()).toEqual([]);
+  session.messages[0].content = "updated";
+  expect(await prepare()).toEqual(session.messages);
+});
+
+test.each([false, true])(
+  "retains or compresses a completed MCP chain as one exchange (summary=%s)",
+  async (sendMemory) => {
+    const session = fixture("gpt-6.3-astra", 1, 4);
+    const next = session.messages;
+    const chain = mcpChain("Q".repeat(6000));
+    session.messages = chain.concat(next);
+    session.mask.modelConfig.contextBudgetTokens = 1024;
+    session.mask.modelConfig.sendMemory = sendMemory;
+    const { chat, started } = requestCapture();
+    const prepared = useChatStore.getState().getMessagesWithMemory({ session });
+    if (!sendMemory) {
+      expect(await prepared).toEqual(next);
+      expect(chat).not.toHaveBeenCalled();
+      return;
+    }
+    const summary = await started;
+    expect(summary.messages.slice(0, -1).map((m) => m.content)).toEqual(
+      chain.map((m) => m.content),
+    );
+    expect(summary.messages[2].role).toBe("assistant");
+    summary.onFinish("both tools completed", { status: 200 } as Response);
+    expect((await prepared).slice(1)).toEqual(next);
+    expect(session.lastSummarizeIndex).toBe(chain.length);
+  },
+);
+
+test.each([2, 4])(
+  "only compresses older exchanges while MCP is awaiting message %i",
+  async (n) => {
+    const session = fixture("gpt-6-luna", 1, 4800);
+    const previous = session.messages;
+    const chain = mcpChain("Q".repeat(2400));
+    const active = chain.slice(0, n);
+    session.messages = previous.concat(active);
+    session.mask.modelConfig.contextBudgetTokens = 1024;
+    session.mask.modelConfig.sendMemory = true;
+    const { chat, started } = requestCapture();
+    const prepared = useChatStore
+      .getState()
+      .getMessagesWithMemory({ session, pendingUserMessage: chain[n] });
+    const summary = await started;
+    expect(summary.messages.slice(0, -1)).toEqual(previous);
+    summary.onFinish("prior chat", { status: 200 } as Response);
+    expect((await prepared).slice(1)).toEqual(active);
+    expect(session.lastSummarizeIndex).toBe(previous.length);
+    expect(chat).toHaveBeenCalledTimes(1);
+  },
+);
+
+test("discards a legacy summary ending immediately before an MCP result", async () => {
+  const session = fixture("gpt-6-luna", 0);
+  session.messages = mcpChain("first question");
+  session.lastSummarizeIndex = 2;
+  session.memoryPrompt = "first question omitted";
+  session.memorySourceHash = summarySourceHash(session.messages, 0, 2);
+  expect(
+    await useChatStore.getState().getMessagesWithMemory({ session }),
+  ).toEqual(session.messages);
+});
+
+test("native recovery also pins its whole originating MCP chain", async () => {
+  const session = fixture("gpt-6-luna", 1, 4000);
+  const chain = mcpChain("initial request");
+  chain[5].openaiResponsesRecoveryPending = true;
+  chain[5].openaiResponsesOutput = [
+    { type: "function_call", name: "lookup", call_id: "a", arguments: "{}" },
+    { type: "function_call_output", call_id: "a", output: "completed" },
+  ];
+  session.messages = chain.concat(session.messages);
+  session.mask.modelConfig.sendMemory = false;
+  session.mask.modelConfig.contextBudgetTokens = 1024;
+  expect(
+    await useChatStore.getState().getMessagesWithMemory({ session }),
+  ).toEqual(chain);
+});
+
+test("a deleted reply leaves a summarizable text fragment, while a live reply blocks the cursor", async () => {
+  const session = fixture("gpt-6-luna", 2, 2);
+  session.messages.splice(1, 1);
+  session.messages[2].content = "A".repeat(80000);
+  const { started } = requestCapture();
+  const req = useChatStore.getState().getMessagesWithMemory({ session });
+  const summary = await started;
+  expect(summary.messages[0]).toEqual(session.messages[0]);
+  summary.onFinish("Keep this fragment.", { status: 200 } as Response);
+  expect((await req)[0]).toMatchObject({
+    role: "assistant",
+    content: expect.stringContaining("fragment"),
+  });
+  expect(session.lastSummarizeIndex).toBe(3);
+  session.messages[0].streaming = true;
+  await expect(
+    useChatStore.getState().getMessagesWithMemory({ session }),
+  ).rejects.toThrow(Locale.Error.ContextSummaryFailed);
+  expect(session.lastSummarizeIndex).toBe(3);
 });
 
 test("an unsigned legacy cursor cannot remove raw facts or restore a cleared summary", async () => {

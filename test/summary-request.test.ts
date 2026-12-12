@@ -358,6 +358,37 @@ describe("resolveSummaryRequestConfig", () => {
     expect(result.max_output_tokens).toBe(12345);
   });
 
+  test("uses the summary model's own effort and mode under administrator locks", () => {
+    const model = "gpt-6.3-astra";
+    const result = resolveSummaryRequestConfig({
+      targetModelConfig: targetModelConfig({
+        compressModel: model,
+        compressProviderName: ServiceProvider.OpenAI,
+      }),
+      fallbackModelConfig: targetModelConfig(),
+      publicConfig: publicConfig({
+        defaults: { model: "gpt-6-luna", reasoningEffort: "low" },
+        forced: {
+          model: "gpt-6-luna",
+          reasoningEffort: "low",
+          reasoningMode: "pro",
+          reasoningContext: "all_turns",
+        },
+        lockedFields: ["reasoningEffort", "reasoningContext", "reasoningMode"],
+        allowedModels: ["gpt-6-luna@OpenAI", model + "@OpenAI"],
+        reasoningEffortDefaults: {
+          models: { "gpt-6-luna": "low", [model]: "high" },
+        },
+      }),
+    });
+    expect(result).toMatchObject({
+      model,
+      reasoningEffort: "high",
+      reasoningMode: "standard",
+      reasoningContext: "auto",
+      max_output_tokens: 30000,
+    });
+  });
   test("keeps a locked administrator effort above per-model defaults", () => {
     const result = resolveSummaryRequestConfig({
       targetModelConfig: targetModelConfig({

@@ -14,18 +14,17 @@ import {
   assertOpenAIResponsesReasoningContext,
   getOpenAIResponsesReasoningContexts,
   canReuseOpenAIResponsesHistory,
-  clampOpenAIResponsesMaxOutputTokens,
   isOpenAIResponsesAdvancedModelConfig,
-  isGpt62Model,
+  resolveOpenAIConfig,
+  withLockedEffortUpdate,
+  type OpenAIDisabledFeatures,
+  type ResolvedOpenAIConfig,
   isGpt6Model,
   isOpenAIResponsesReasoningEffortForModel,
   isOpenAIResponsesReasoningModelConfig,
   isOpenAIResponsesTextVerbosityModelConfig,
-  normalizeOpenAIResponsesReasoningEffort,
   parseOpenAIResponsesInputImageDetail,
   parseOpenAIResponsesPromptCacheMode,
-  parseOpenAIResponsesReasoningContext,
-  parseOpenAIResponsesReasoningMode,
   OPENAI_RESPONSES_PROMPT_CACHE_TTL,
   OPENAI_RESPONSES_DEFAULT_TEXT_VERBOSITY,
   supportsOpenAIResponsesSampling,
@@ -313,6 +312,7 @@ function toResponsesInput(
 type BuildResponsesParams = {
   messages: ChatOptions["messages"];
   historyScope?: string;
+  disabledFeatures?: OpenAIDisabledFeatures;
   contextBudget?: number;
   effortLocked?: boolean;
   modelConfig: ModelConfig;
@@ -337,8 +337,8 @@ export function finishOpenAIContinuation(
   contextTokens?: number,
   reasoningTokenCounts?: OpenAIReasoningTokenCounts,
 ): OpenAIResponsesContinuation {
-  // Older receipts hash exactly eight fields. Add the optional measurements
-  // only when present, so a pre-calibration prefix still verifies byte-for-byte.
+  // Retain the original shape for unmeasured turns. Never use an edited or
+  // previously unchecked retained-token count to discount a stored prefix.
   const measurements = Object.entries(reasoningTokenCounts ?? {}).sort(
     ([a], [b]) => a.localeCompare(b),
   );
@@ -356,6 +356,7 @@ export function finishOpenAIContinuation(
         request.baseEffort,
         request.effort,
         ...(measurements.length ? [measurements] : []),
+        ...(contextTokens !== undefined ? [{ contextTokens }] : []),
       ]),
     ),
     ...(contextTokens !== undefined ? { contextTokens } : {}),
@@ -365,10 +366,12 @@ export function finishOpenAIContinuation(
 
 function buildVerifiedHistory(
   params: BuildResponsesParams,
+  effective: ResolvedOpenAIConfig,
   imageDetail?: OpenAIResponsesInputImageDetail,
 ) {
   const config = params.modelConfig;
-  const usesDeveloperInput = isGpt62Model(config.model);
+  const { caps, mode, context, effort: desired, canUpdate } = effective;
+  const usesDeveloperInput = !!caps?.developerPrefix;
   const stable: string[] = [];
   const turn: string[] = [];
   const instructions: string[] = [];
@@ -380,13 +383,7 @@ function buildVerifiedHistory(
     (message.openaiInstructionScope === "stable" ? stable : turn).push(text);
   }
   const developer = stable.join("\n\n");
-  const mode = parseOpenAIResponsesReasoningMode(config.reasoningMode);
-  const desired = normalizeOpenAIResponsesReasoningEffort(
-    config.reasoningEffort,
-    config.model,
-  );
-  const canUpdateEffort =
-    usesDeveloperInput && mode === "standard" && params.truncation !== "auto";
+  const canUpdateEffort = canUpdate && params.truncation !== "auto";
   let prefix = hash(
     JSON.stringify([
       params.historyScope,
@@ -394,7 +391,7 @@ function buildVerifiedHistory(
       config.model,
       usesDeveloperInput ? developer : instructions,
       mode,
-      config.reasoningContext,
+      context,
       imageDetail,
       params.textFormat,
       params.textVerbosity ?? config.textVerbosity,
@@ -448,7 +445,7 @@ function buildVerifiedHistory(
       { prefix, baseEffort: original, effort },
       message.content,
       message,
-      undefined,
+      saved?.contextTokens,
       saved?.reasoningTokenCounts,
     );
     const verified =
@@ -482,7 +479,7 @@ function buildVerifiedHistory(
       message.openaiResponseStored &&
       message.openaiResponseId &&
       (params.contextBudget === undefined ||
-        (Number.isFinite(saved.contextTokens) && saved.contextTokens! > 0))
+        (Number.isSafeInteger(saved.contextTokens) && saved.contextTokens! > 0))
         ? {
             id: message.openaiResponseId,
             end: turnStart,
@@ -491,7 +488,11 @@ function buildVerifiedHistory(
         : undefined;
   }
   applyEffort(desired, desired);
-  const selected = stored ? input.slice(stored.end) : input;
+  const fresh = stored ? input.slice(stored.end) : input;
+  const selected =
+    stored && params.effortLocked && canUpdateEffort
+      ? withLockedEffortUpdate(fresh, desired)
+      : fresh;
   const scopedInstructions = usesDeveloperInput ? turn : instructions;
   return {
     input: selected.length ? selected : "",
@@ -525,14 +526,18 @@ export function prepareOpenAIResponsesRequest(params: BuildResponsesParams) {
   const inputImageDetail = supportsAdvancedFeatures
     ? parseOpenAIResponsesInputImageDetail(params.modelConfig.inputImageDetail)
     : undefined;
+  const effective = resolveOpenAIConfig(
+    params.modelConfig,
+    params.disabledFeatures,
+  );
   const verifiedInput =
     supportsAdvancedFeatures &&
-    (isGpt62Model(params.modelConfig.model) ||
+    (effective.caps?.developerPrefix ||
       (isGpt6Model(params.modelConfig.model) &&
         (params.historyScope !== undefined ||
           Boolean(params.contextBudget) ||
           params.messages.some((message) => message.openaiContinuation))))
-      ? buildVerifiedHistory(params, inputImageDetail)
+      ? buildVerifiedHistory(params, effective, inputImageDetail)
       : undefined;
   const { instructions, input, previousResponseId } =
     verifiedInput ??
@@ -556,10 +561,7 @@ export function prepareOpenAIResponsesRequest(params: BuildResponsesParams) {
   }
 
   if (params.modelConfig.max_output_tokens > 0) {
-    payload.max_output_tokens = clampOpenAIResponsesMaxOutputTokens(
-      params.modelConfig.max_output_tokens,
-      params.modelConfig.model,
-    );
+    payload.max_output_tokens = effective.maxOutputTokens;
   }
 
   if (supportsReasoning) {
@@ -570,25 +572,16 @@ export function prepareOpenAIResponsesRequest(params: BuildResponsesParams) {
       );
     }
     payload.reasoning = {
-      effort:
-        verifiedInput?.continuation.baseEffort ??
-        (normalizeOpenAIResponsesReasoningEffort(
-          params.modelConfig.reasoningEffort,
-          params.modelConfig.model,
-        ) as OpenAIResponsesReasoningEffort),
+      effort: verifiedInput?.continuation.baseEffort ?? effective.effort,
       summary: params.reasoningSummary,
       ...(supportsAdvancedFeatures
         ? {
-            mode: parseOpenAIResponsesReasoningMode(
-              params.modelConfig.reasoningMode,
-            ),
+            ...(effective.caps?.supportsPro === false
+              ? {}
+              : { mode: effective.mode }),
             ...(getOpenAIResponsesReasoningContexts(params.modelConfig.model)
               .length > 1
-              ? {
-                  context: parseOpenAIResponsesReasoningContext(
-                    params.modelConfig.reasoningContext,
-                  ),
-                }
+              ? { context: effective.context }
               : {}),
           }
         : {}),
@@ -618,7 +611,13 @@ export function prepareOpenAIResponsesRequest(params: BuildResponsesParams) {
     payload.store = params.store;
   }
 
-  if (params.serviceTier) {
+  if (
+    params.serviceTier &&
+    !(
+      params.serviceTier === "ultrafast" &&
+      effective.caps?.supportsUltrafast === false
+    )
+  ) {
     payload.service_tier = params.serviceTier;
   }
 
@@ -649,14 +648,15 @@ export function prepareOpenAIResponsesRequest(params: BuildResponsesParams) {
     }
   }
 
-  const requestPayload = supportsAdvancedFeatures
-    ? applyOpenAIResponsesPromptCachePolicy(payload, {
-        mode: parseOpenAIResponsesPromptCacheMode(
-          params.modelConfig.promptCacheMode,
-        ),
-        key: params.modelConfig.promptCacheKey,
-      })
-    : payload;
+  const requestPayload =
+    supportsAdvancedFeatures && effective.cacheOptions
+      ? applyOpenAIResponsesPromptCachePolicy(payload, {
+          mode: parseOpenAIResponsesPromptCacheMode(
+            params.modelConfig.promptCacheMode,
+          ),
+          key: params.modelConfig.promptCacheKey,
+        })
+      : payload;
   return {
     payload: requestPayload,
     continuation: verifiedInput?.continuation,
@@ -664,6 +664,10 @@ export function prepareOpenAIResponsesRequest(params: BuildResponsesParams) {
     reasoningTokenCounts: verifiedInput?.reasoningTokenCounts,
   };
 }
+
+export type OpenAIHistoryPlan = ReturnType<
+  typeof prepareOpenAIResponsesRequest
+>;
 
 export function buildOpenAIResponsesPayload(
   params: BuildResponsesParams,

@@ -31,6 +31,65 @@ function policy(
 }
 
 describe("OpenAI Responses administrator policy", () => {
+  test.each([
+    { model: "gpt-5.6", reasoning: undefined },
+    { model: "gpt-5.6-sol", reasoning: { effort: "max" } },
+    { model: "gpt-5.6-luna", reasoning: { effort: "minimal" } },
+    { model: "gpt-5.6-terra", reasoning: { effort: 17 } },
+    { model: "gpt-5.6-sol-2026-06-01", reasoning: null },
+  ])("uses the public scalar effort for locked $model", (body) => {
+    const before = JSON.stringify(body);
+    const result = enforceLockedOpenAIResponsesPolicy(
+      body,
+      policy({
+        lockedFields: ["reasoningEffort"],
+        reasoningEffort: "medium",
+        reasoningEffortDefaults: {
+          default: "low",
+          models: { [body.model]: "high" },
+        },
+      }),
+    );
+    expect(result.reasoning).toEqual({ effort: "medium" });
+    expect(JSON.stringify(body)).toBe(before);
+  });
+
+  test("projects an unsupported locked effort without changing other GPT-5.6 settings", () => {
+    const body = {
+      model: "gpt-5.6-sol",
+      reasoning: { effort: "max", summary: "auto", mode: "standard" },
+    };
+    const locked = policy({
+      lockedFields: ["reasoningEffort"],
+      reasoningEffort: "minimal",
+    });
+    expect(enforceLockedOpenAIResponsesPolicy(body, locked).reasoning).toEqual({
+      ...body.reasoning,
+      effort: "low",
+    });
+    expect(
+      enforceLockedOpenAIResponsesPolicy(body, { ...locked, lockedFields: [] }),
+    ).toEqual(body);
+    const older = { ...body, model: "gpt-5.5" };
+    expect(enforceLockedOpenAIResponsesPolicy(older, locked)).toEqual(older);
+  });
+
+  test("does not allow a GPT-5.6 input item to override a locked effort", () => {
+    const body = {
+      model: "gpt-5.6-sol",
+      input: [{ type: "configuration_update", reasoning: { effort: "high" } }],
+    };
+    expect(() =>
+      enforceLockedOpenAIResponsesPolicy(
+        body,
+        policy({ lockedFields: ["reasoningEffort"], reasoningEffort: "low" }),
+      ),
+    ).toThrow("Configuration updates");
+    expect(
+      enforceLockedOpenAIResponsesPolicy(body, policy({ lockedFields: [] })),
+    ).toEqual(body);
+  });
+
   test("enforces all locked GPT-5.6 fields without mutating the input", () => {
     const body = {
       model: "gpt-5.6-terra",

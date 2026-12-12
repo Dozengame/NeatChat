@@ -5,6 +5,13 @@ jest.mock("../app/client/api", () => ({
   ClientApi: jest.fn(),
 }));
 
+import { prepareOpenAIResponsesRequest } from "../app/client/platforms/openai-responses-builder";
+import {
+  applyOpenAIResponsesModelConstraints,
+  applyOpenAIResponsesContextOnModelChange,
+  resolveOpenAIConfig,
+} from "../app/utils/openai-responses";
+import { resolveOpenAIContextBudget } from "../app/utils/context-budget";
 import { ServiceProvider } from "../app/constant";
 import { applyPublicAppConfig, useAccessStore } from "../app/store/access";
 import { useChatStore } from "../app/store/chat";
@@ -119,7 +126,7 @@ function session(id: string, model: string, syncGlobalConfig = false) {
     messages: [
       {
         id: `${id}-message`,
-        role: "assistant",
+        role: "assistant" as const,
         model,
         content: `![saved image](https://example.test/${id}.png)`,
         date: "2026/09/22 10:00:00",
@@ -137,7 +144,7 @@ function session(id: string, model: string, syncGlobalConfig = false) {
       syncGlobalConfig,
       modelConfig: modelConfig(model),
       modelConfigMeta: overrideMeta("conversation_override"),
-      lang: "cn",
+      lang: "cn" as const,
       builtin: false,
       createdAt: 123,
       plugin: [],
@@ -167,6 +174,150 @@ describe("GPT-6 and Flare public configuration migration", () => {
     } as any);
   });
 
+  test.each(["gpt-6-luna", "gpt-6-sol", "gpt-6-astra"])(
+    "%s restores earlier context settings without fetching a public config",
+    async (model) => {
+      const settings = useAppConfig.persist;
+      const chats = useChatStore.persist;
+      const previousSettings = settings.getOptions();
+      const previousChats = chats.getOptions();
+      const original = {
+        ...modelConfig(model),
+        reasoningContext: "all_turns" as const,
+      };
+      const saved = session("desktop", model);
+      saved.mask.modelConfig.reasoningContext = "current_turn";
+      try {
+        settings.setOptions({
+          storage: {
+            getItem: async () => ({
+              version: previousSettings.version,
+              state: {
+                ...useAppConfig.getState(),
+                modelConfig: { ...original },
+              },
+            }),
+            setItem: jest.fn(),
+            removeItem: jest.fn(),
+          },
+        });
+        await settings.rehydrate();
+        const global = useAppConfig.getState().modelConfig;
+        expect(global).toMatchObject({
+          reasoningContext: "auto",
+          preferredReasoningContext: "all_turns",
+        });
+        chats.setOptions({
+          storage: {
+            getItem: async () => ({
+              version: previousChats.version,
+              state: {
+                ...useChatStore.getState(),
+                sessions: [saved],
+                currentSessionIndex: 0,
+              },
+            }),
+            setItem: jest.fn(),
+            removeItem: jest.fn(),
+          },
+        });
+        await chats.rehydrate();
+        const current = useChatStore.getState().currentSession()
+          .mask.modelConfig;
+        expect(current).toMatchObject({
+          reasoningContext: "auto",
+          preferredReasoningContext: "current_turn",
+        });
+        useChatStore.getState().newSession({
+          ...saved.mask,
+          modelConfig: { ...original, reasoningContext: "current_turn" },
+        });
+        const independent = useChatStore.getState().currentSession()
+          .mask.modelConfig;
+        expect(independent).toMatchObject({
+          reasoningContext: "auto",
+          preferredReasoningContext: "current_turn",
+        });
+        for (const config of [global, current, independent]) {
+          const prepared = prepareOpenAIResponsesRequest({
+            modelConfig: config,
+            messages: [{ role: "user", content: "hello" }],
+          });
+          expect(prepared.payload.reasoning).not.toHaveProperty("context");
+          const compatible = { ...config, model: "gpt-6.1-sol" };
+          applyOpenAIResponsesContextOnModelChange(compatible, model, "OpenAI");
+          expect(compatible.reasoningContext).toBe(
+            config.preferredReasoningContext,
+          );
+        }
+      } finally {
+        settings.setOptions(previousSettings);
+        chats.setOptions(previousChats);
+      }
+    },
+  );
+
+  test.each([false, true])(
+    "an independent legacy mask keeps its own history and reasoning choices (has meta=%s)",
+    (hasMeta) => {
+      const deployment = publicConfig();
+      deployment.defaults.contextBudgetTokens = 16384;
+      deployment.allowedModels.push("gpt-6.3-astra@OpenAI");
+      const global = {
+        ...modelConfig("gpt-6.3-astra"),
+        historyMode: "tokens" as const,
+        preferredReasoningEffort: "none" as const,
+        reasoningEffort: "low" as const,
+        preferredReasoningMode: "pro" as const,
+      };
+      const own = { source: "user_override", updatedAt: 1 } as const;
+      useAppConfig.setState({
+        modelConfig: global,
+        modelConfigMeta: {
+          ...overrideMeta("user_override"),
+          reasoningEffort: own,
+          historyMode: own,
+          contextBudgetTokens: own,
+        },
+        serverConfigSnapshot: deployment,
+      });
+      const mask = session("independent", "gpt-6-luna").mask;
+      mask.modelConfig.historyMessageCount = 0;
+      mask.modelConfig.reasoningEffort = "high";
+      const local = { source: "conversation_override", updatedAt: 2 } as const;
+      mask.modelConfigMeta = hasMeta
+        ? { historyMessageCount: local, reasoningEffort: local }
+        : {};
+      useChatStore.getState().newSession(mask);
+      for (let i = 0; i < 2; i++) {
+        const { modelConfig: cfg, modelConfigMeta: meta } = useChatStore
+          .getState()
+          .currentSession().mask;
+        expect(resolveOpenAIContextBudget(cfg, meta, 16384)).toBe(0);
+        expect(cfg.reasoningEffort).toBe("high");
+        expect(cfg.preferredReasoningEffort).toBeUndefined();
+        expect(cfg.preferredReasoningMode).toBeUndefined();
+        applyPublicAppConfig(deployment);
+      }
+    },
+  );
+  test("reset retains administrator Pro for the next supported model", () => {
+    const deployment = publicConfig();
+    deployment.defaults.model = "gpt-6.3-astra";
+    deployment.allowedModels.push("gpt-6.3-astra@OpenAI", "gpt-6.2-sol@OpenAI");
+    deployment.configuredReasoningMode = "pro";
+    deployment.forced.reasoningMode = "standard";
+    useAppConfig.setState({ serverConfigSnapshot: deployment });
+    useAppConfig.getState().reset();
+    const reset = useAppConfig.getState().modelConfig;
+    expect(reset.reasoningMode).toBe("standard");
+    const next = { ...reset, model: "gpt-6.2-sol" };
+    applyOpenAIResponsesModelConstraints(next);
+    expect(resolveOpenAIConfig(next)).toMatchObject({
+      mode: "pro",
+      canUpdate: false,
+    });
+  });
   test("migrates global, ordinary and temporary GPT-5.6 configs to Luna", () => {
     const ordinary = session("ordinary", "gpt-5.6-terra");
     const synced = session("synced", "gpt-5.6-sol", true);
@@ -392,7 +543,7 @@ describe("GPT-6 and Flare public configuration migration", () => {
         useChatStore
           .getState()
           .sessions.map((s) => s.mask.modelConfig.reasoningContext),
-      ).toEqual(["auto", locked ? "auto" : "current_turn", "all_turns"]);
+      ).toEqual(["auto", "auto", "auto"]);
     },
   );
 
@@ -472,6 +623,61 @@ describe("GPT-6 and Flare public configuration migration", () => {
         locked: true,
       });
     }
+  });
+
+  test("upgrading to a locked token budget preserves old count choices and releases removed locks", () => {
+    const next = publicConfig();
+    next.defaults.contextBudgetTokens = 16384;
+    next.lockedFields.push("contextBudgetTokens");
+    const saved = session("count-zero", "gpt-6-luna");
+    saved.mask.modelConfig.historyMessageCount = 0;
+    const inherited = session("new", "gpt-6-luna");
+    useChatStore.setState({ sessions: [saved, inherited] } as any);
+    for (let i = 0; i < 2; i++) {
+      applyPublicAppConfig(next);
+      const budgets = useChatStore
+        .getState()
+        .sessions.map(({ mask }) =>
+          resolveOpenAIContextBudget(
+            mask.modelConfig,
+            mask.modelConfigMeta,
+            16384,
+          ),
+        );
+      expect(budgets).toEqual([0, 16384]);
+    }
+    next.lockedFields = ["historyMessageCount"];
+    applyPublicAppConfig(next);
+    next.lockedFields = [];
+    applyPublicAppConfig(next);
+    expect(
+      useAppConfig.getState().modelConfigMeta?.historyMessageCount?.locked,
+    ).toBeFalsy();
+    expect(
+      useChatStore.getState().sessions[0].mask.modelConfigMeta
+        ?.historyMessageCount?.locked,
+    ).toBeFalsy();
+  });
+
+  test("reset restores the live server's default and locks instead of the built-in model", () => {
+    const next = publicConfig();
+    next.defaults.model = "gpt-6.3-astra";
+    next.allowedModels = ["gpt-6.3-astra@OpenAI"];
+    next.lockedFields.push("max_output_tokens");
+    next.forced.max_output_tokens = 45678;
+    applyPublicAppConfig(next);
+    useAppConfig.getState().reset();
+    const restored = useAppConfig.getState();
+    expect(restored.modelConfig).toMatchObject({
+      model: "gpt-6.3-astra",
+      reasoningEffort: "medium",
+      max_output_tokens: 45678,
+    });
+    expect(restored.modelConfigMeta?.max_output_tokens).toMatchObject({
+      source: "admin_forced",
+      locked: true,
+    });
+    expect(restored.serverConfigSnapshot).toEqual(next);
   });
 
   test("inherits changing deployment budgets and preserves explicitly selected history counts", () => {

@@ -1,5 +1,6 @@
 import {
-  clampOpenAIResponsesMaxOutputTokens,
+  isGpt6Model,
+  resolveOpenAIConfig,
   normalizeOpenAIResponsesReasoningEffort,
   parseOpenAIResponsesTextVerbosity,
   resolveOpenAIResponsesReasoningEffortDefault,
@@ -15,6 +16,7 @@ import type { ModelTestResult } from "./model-test";
 
 export type OpenAIModelTestServerConfig = {
   openaiMaxOutputTokens?: number;
+  defaultModel?: string;
   openaiReasoningEffort?: string;
   openaiReasoningEffortDefaults?: OpenAIResponsesReasoningEffortDefaults;
   openaiTextVerbosity?: string;
@@ -27,29 +29,31 @@ export function buildOpenAIModelTestRequest(
   const textVerbosity = supportsOpenAIResponsesTextVerbosity(model)
     ? parseOpenAIResponsesTextVerbosity(serverConfig.openaiTextVerbosity)
     : undefined;
-  const maxOutputTokens = clampOpenAIResponsesMaxOutputTokens(
-    serverConfig.openaiMaxOutputTokens ?? 16,
+  const configured = resolveOpenAIResponsesReasoningEffortDefault({
     model,
-  );
+    defaults: serverConfig.openaiReasoningEffortDefaults,
+  });
+  const isDefault =
+    !serverConfig.defaultModel ||
+    model === serverConfig.defaultModel.split("@")[0];
+  const { effort, maxOutputTokens } = resolveOpenAIConfig({
+    model,
+    reasoningEffort:
+      configured ??
+      normalizeOpenAIResponsesReasoningEffort(
+        isDefault ? serverConfig.openaiReasoningEffort : undefined,
+        model,
+      ),
+    max_output_tokens:
+      serverConfig.openaiMaxOutputTokens ?? (isGpt6Model(model) ? 1024 : 16),
+  });
 
   return {
     model,
-    input: "Hello!",
+    input: isGpt6Model(model) ? "Reply with just OK." : "Hello!",
     ...(maxOutputTokens > 0 ? { max_output_tokens: maxOutputTokens } : {}),
     ...(supportsOpenAIResponsesReasoning(model)
-      ? {
-          reasoning: {
-            effort:
-              resolveOpenAIResponsesReasoningEffortDefault({
-                model,
-                defaults: serverConfig.openaiReasoningEffortDefaults,
-              }) ??
-              normalizeOpenAIResponsesReasoningEffort(
-                serverConfig.openaiReasoningEffort,
-                model,
-              ),
-          },
-        }
+      ? { reasoning: { effort } }
       : {}),
     ...(textVerbosity ? { text: { verbosity: textVerbosity } } : {}),
     stream: false,
@@ -63,7 +67,14 @@ function asRecord(value: unknown) {
 }
 
 function hasVisibleOutput(payload: Record<string, unknown>) {
-  if (typeof payload.output_text === "string" && payload.output_text.trim()) {
+  const hasPhases =
+    Array.isArray(payload.output) &&
+    payload.output.some((item) => asRecord(item)?.phase);
+  if (
+    !hasPhases &&
+    typeof payload.output_text === "string" &&
+    payload.output_text.trim()
+  ) {
     return true;
   }
   return (
@@ -72,6 +83,7 @@ function hasVisibleOutput(payload: Record<string, unknown>) {
       const message = asRecord(item);
       return (
         message?.type === "message" &&
+        message.phase !== "commentary" &&
         Array.isArray(message.content) &&
         message.content.some((part) => {
           const content = asRecord(part);
@@ -97,7 +109,14 @@ export function getOpenAIModelTestResult({
   isJson: boolean;
   responseTime: number;
 }): ModelTestResult {
-  const base = { success: false, responseTime, timeout: false };
+  const base = {
+    success: false,
+    responseTime,
+    timeout: false,
+    reachable: true,
+    generated: false,
+    capabilitiesTested: false,
+  };
   if (!response.ok) {
     return {
       ...base,
@@ -158,7 +177,9 @@ export function getOpenAIModelTestResult({
     };
   }
   return {
+    ...base,
     success: true,
+    generated: true,
     message: `文本生成通过，响应时间: ${(responseTime / 1000).toFixed(2)}s`,
     responseTime,
     timeout: false,

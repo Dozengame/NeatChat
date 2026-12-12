@@ -2,10 +2,9 @@ import { ServiceProvider } from "../constant";
 import type { ModelConfig } from "../store/config";
 import { isOpenAIImageGenerationModelConfig } from "./openai-image";
 import {
-  clampOpenAIResponsesMaxOutputTokens,
-  getMaxOutputTokensForReasoningEffort,
+  resolveOpenAIConfig,
+  isGpt6Model,
   isOpenAIResponsesReasoningModelConfig,
-  normalizeOpenAIResponsesReasoningEffort,
   OPENAI_RESPONSES_DEFAULT_MODEL,
   resolveOpenAIResponsesReasoningEffortDefault,
 } from "./openai-responses";
@@ -21,6 +20,8 @@ export type SummaryRequestConfig = {
   providerName: string;
   reasoningEffort: ModelConfig["reasoningEffort"] | undefined;
   max_output_tokens: number | undefined;
+  reasoningMode?: ModelConfig["reasoningMode"];
+  reasoningContext?: ModelConfig["reasoningContext"];
   source: "summary_override" | "server_default" | "fallback";
   followsDefault: boolean;
   defaultModelRef: string;
@@ -32,6 +33,8 @@ type SummaryResolverModelConfig = Pick<
   | "providerName"
   | "compressModel"
   | "compressProviderName"
+  | "reasoningMode"
+  | "reasoningContext"
   | "reasoningEffort"
   | "max_output_tokens"
 >;
@@ -131,6 +134,8 @@ export function resolveSummaryRequestConfig(params: {
   });
 
   let reasoningEffort: ModelConfig["reasoningEffort"] | undefined;
+  let reasoningMode = targetModelConfig.reasoningMode;
+  let reasoningContext = targetModelConfig.reasoningContext;
   let maxOutputTokens = publicConfig?.forced.max_output_tokens;
   if (supportsReasoning) {
     const configuredEffort = resolveOpenAIResponsesReasoningEffortDefault({
@@ -146,16 +151,28 @@ export function resolveSummaryRequestConfig(params: {
       ? publicConfig?.forced.reasoningEffort ??
         publicConfig?.defaults.reasoningEffort
       : undefined;
-    reasoningEffort = lockedEffort
-      ? normalizeOpenAIResponsesReasoningEffort(lockedEffort, model)
-      : configuredEffort ??
-        normalizeOpenAIResponsesReasoningEffort(scalarDefault, model);
-    maxOutputTokens = clampOpenAIResponsesMaxOutputTokens(
-      typeof maxOutputTokens === "number"
-        ? maxOutputTokens
-        : getMaxOutputTokensForReasoningEffort(reasoningEffort),
+    const resolved = resolveOpenAIConfig({
       model,
-    );
+      providerName,
+      reasoningEffort: isGpt6Model(model)
+        ? configuredEffort ?? scalarDefault
+        : lockedEffort ?? configuredEffort ?? scalarDefault,
+      max_output_tokens: maxOutputTokens,
+      reasoningContext:
+        publicConfig?.configuredReasoningContext ??
+        publicConfig?.forced.reasoningContext ??
+        reasoningContext,
+      reasoningMode:
+        publicConfig?.configuredReasoningMode ??
+        publicConfig?.forced.reasoningMode ??
+        reasoningMode,
+    });
+    reasoningEffort = resolved.effort;
+    maxOutputTokens = resolved.maxOutputTokens;
+    if (resolved.caps) {
+      reasoningContext = resolved.context;
+      reasoningMode = resolved.mode;
+    }
   } else if (typeof maxOutputTokens !== "number") {
     maxOutputTokens = overrideWasApplied
       ? targetModelConfig.max_output_tokens
@@ -166,6 +183,8 @@ export function resolveSummaryRequestConfig(params: {
     model,
     providerName,
     reasoningEffort,
+    reasoningMode,
+    reasoningContext,
     max_output_tokens: maxOutputTokens,
     source: overrideWasApplied
       ? "summary_override"

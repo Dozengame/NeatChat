@@ -631,6 +631,9 @@ export function usageErrorResponse(result: UsageCheckResult) {
 async function recordTokenUsage(req: NextRequest, tokens: number) {
   const profile = getRequestProfile(req);
   if (!profile || tokens <= 0) return;
+  if (req.nextUrl.pathname === "/api/openai/v1/responses") {
+    console.info("[OpenAI] Responses usage", { tokens });
+  }
 
   const serverConfig = getServerSideConfig();
   const config = serverConfig.accessControl;

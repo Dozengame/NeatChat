@@ -104,7 +104,10 @@ import {
 
 import dynamic from "next/dynamic";
 
-import { ChatControllerPool } from "../client/controller";
+import {
+  ChatControllerPool,
+  recoverInterruptedStreams,
+} from "../client/controller";
 import { DalleStyle, OpenAIImageQuality, OpenAIImageSize } from "../typing";
 import { Prompt, usePromptStore } from "../store/prompt";
 import Locale from "../locales";
@@ -129,13 +132,12 @@ import {
   ENABLE_TEXT_TO_SPEECH,
   ModelProvider,
   Path,
-  REQUEST_TIMEOUT_MS,
   UNFINISHED_INPUT,
   ServiceProvider,
 } from "../constant";
 import { Avatar } from "./avatar";
 import { ContextPrompts, MaskAvatar, MaskConfig } from "./mask";
-import { useMaskStore } from "../store/mask";
+import { useMaskStore, type Mask } from "../store/mask";
 import { useChatCommand, useCommand } from "../command";
 import { prettyObject } from "../utils/format";
 import { getClientConfig } from "../config/client";
@@ -148,7 +150,9 @@ import {
   filterOpenAIResponsesReasoningEfforts,
   getMaxOutputTokensForReasoningEffort,
   clampOpenAIResponsesMaxOutputTokens,
+  getOpenAIConfigAdjustments,
   isOpenAIResponsesReasoningModelConfig,
+  supportsOpenAIResponsesFunctionTools,
   includeCurrentOpenAIResponsesReasoningEffort,
   normalizeOpenAIResponsesReasoningEffort,
   OPENAI_RESPONSES_DEFAULT_REASONING_EFFORT,
@@ -230,6 +234,10 @@ import {
   resolvePreferredChatHomeModel,
 } from "./chat-home-mode";
 import { getComposerSubmitState } from "../utils/composer-submit";
+import {
+  setContextBoundary,
+  removeChatMessage,
+} from "../utils/context-boundary";
 
 const localStorage = safeLocalStorage();
 
@@ -243,6 +251,48 @@ const reasoningLabels: Record<OpenAIChatReasoningEffort, string> = {
   xhigh: Locale.Settings.ReasoningEffort.XHigh,
   max: Locale.Settings.ReasoningEffort.Max,
 };
+function selectConversationEffort(
+  mask: Mask,
+  effort: OpenAIChatReasoningEffort,
+) {
+  const snapshot = useAppConfig.getState().serverConfigSnapshot;
+  const output = mask.modelConfigMeta?.max_output_tokens;
+  const config = mask.modelConfig;
+  delete config.preferredReasoningEffort;
+  config.reasoningEffort = effort;
+  if (
+    !output?.locked &&
+    output?.source !== "admin_forced" &&
+    output?.source !== "conversation_override" &&
+    output?.source !== "user_override"
+  ) {
+    config.max_output_tokens = clampOpenAIResponsesMaxOutputTokens(
+      useAccessStore.getState().openaiMaxOutputTokens ??
+        getMaxOutputTokensForReasoningEffort(effort),
+      config.model,
+    );
+  }
+  mask.modelConfigMeta = {
+    ...mask.modelConfigMeta,
+    reasoningEffort: createConfigFieldMeta({
+      source: "conversation_override",
+      publicConfig: snapshot,
+    }),
+  };
+  mask.syncGlobalConfig = false;
+}
+
+function selectedModelNotice(mask: Mask) {
+  const model = mask.modelConfig.model;
+  const adjusted = getOpenAIConfigAdjustments(
+    mask.modelConfig,
+    useAppConfig.getState().serverConfigSnapshot,
+  );
+  return adjusted.length
+    ? Locale.Chat.ModelMenu.CompatibilityAdjusted(model)
+    : model;
+}
+
 const reasoningDescriptions: Record<OpenAIChatReasoningEffort, string> = {
   none: Locale.Settings.ReasoningEffort.NoneDescription,
   minimal: Locale.Settings.ReasoningEffort.MinimalDescription,
@@ -730,9 +780,8 @@ const ClearContextDivider = React.forwardRef<HTMLButtonElement>(
         onClick={() => {
           const chatStore = useChatStore.getState();
           const session = chatStore.currentSession();
-          chatStore.updateTargetSession(
-            session,
-            (session) => (session.clearContextIndex = undefined),
+          chatStore.updateTargetSession(session, (session) =>
+            setContextBoundary(session, false),
           );
         }}
       >
@@ -1286,12 +1335,10 @@ function useChatActionsView(props: ChatActionsProps) {
                 icon={<BreakIcon />}
                 onClick={() => {
                   chatStore.updateTargetSession(session, (session) => {
-                    if (session.clearContextIndex === session.messages.length) {
-                      session.clearContextIndex = undefined;
-                    } else {
-                      session.clearContextIndex = session.messages.length;
-                      session.memoryPrompt = ""; // will clear memory
-                    }
+                    setContextBoundary(
+                      session,
+                      session.clearContextIndex !== session.messages.length,
+                    );
                   });
                   requestAnimationFrame(() => props.scrollToBottom());
                   completeMobileAction();
@@ -1375,12 +1422,16 @@ function useChatActionsView(props: ChatActionsProps) {
                       }),
                     };
                     session.mask.syncGlobalConfig = false;
-                    // 如果切换到非 gemini-2.0-flash-exp 模型，清除插件选择
-                    if (model !== "gemini-2.0-flash-exp") {
+                    if (
+                      model !== "gemini-2.0-flash-exp" &&
+                      !supportsOpenAIResponsesFunctionTools(
+                        session.mask.modelConfig,
+                      )
+                    ) {
                       session.mask.plugin = [];
                     }
                   });
-                  showToast(model);
+                  showToast(selectedModelNotice(session.mask));
                 }}
                 showSearch={config.enableModelSearch ?? false}
               />
@@ -1557,13 +1608,6 @@ function ChatInputReasoningAction() {
       model: currentModel,
       providerName: currentProviderName,
     });
-  const getReasoningMaxOutputTokens = (effort: OpenAIChatReasoningEffort) =>
-    clampOpenAIResponsesMaxOutputTokens(
-      accessStore.openaiMaxOutputTokens ??
-        getMaxOutputTokensForReasoningEffort(effort),
-      currentModel,
-    );
-
   if (!showReasoningSelector) return null;
 
   const openReasoningSelector = () => {
@@ -1578,21 +1622,7 @@ function ChatInputReasoningAction() {
     const reasoningEffort = selection[0];
     if (!reasoningEffort) return;
     chatStore.updateTargetSession(session, (session) => {
-      session.mask.modelConfig.reasoningEffort = reasoningEffort;
-      session.mask.modelConfig.max_output_tokens =
-        getReasoningMaxOutputTokens(reasoningEffort);
-      session.mask.modelConfigMeta = {
-        ...(session.mask.modelConfigMeta ?? {}),
-        reasoningEffort: createConfigFieldMeta({
-          source: "conversation_override",
-          publicConfig: useAppConfig.getState().serverConfigSnapshot,
-        }),
-        max_output_tokens: createConfigFieldMeta({
-          source: "conversation_override",
-          publicConfig: useAppConfig.getState().serverConfigSnapshot,
-        }),
-      };
-      session.mask.syncGlobalConfig = false;
+      selectConversationEffort(session.mask, reasoningEffort);
     });
     showToast(reasoningLabels[reasoningEffort]);
   };
@@ -2173,6 +2203,7 @@ function useChatInnerView() {
     markdownStressQaEnabled && !markdownStressQaInteractiveInputEnabled;
   const streamingMessageIds = session.messages
     .filter((message) => message.streaming)
+    .filter((message) => ChatControllerPool.isActive(session.id, message.id))
     .map((message) => message.id);
   const hasActiveInputContent =
     userInput.trim().length > 0 ||
@@ -2220,9 +2251,8 @@ function useChatInnerView() {
     prev: () => chatStore.nextSession(-1),
     next: () => chatStore.nextSession(1),
     clear: () =>
-      chatStore.updateTargetSession(
-        session,
-        (session) => (session.clearContextIndex = session.messages.length),
+      chatStore.updateTargetSession(session, (session) =>
+        setContextBoundary(session, true),
       ),
     fork: () => chatStore.forkSession(),
     del: () => chatStore.deleteSession(chatStore.currentSessionIndex),
@@ -2364,7 +2394,9 @@ function useChatInnerView() {
 
     setIsLoading(true);
     chatStore
-      .onUserInput(finalUserInput, attachImages)
+      .onUserInput(finalUserInput, attachImages, false, {
+        openaiSearchInput: userInput,
+      })
       .then(() => setIsLoading(false));
 
     setAttachImages([]);
@@ -2406,23 +2438,8 @@ function useChatInnerView() {
 
   useEffect(() => {
     updateTargetSession(session, (session) => {
-      const stopTiming = Date.now() - REQUEST_TIMEOUT_MS;
-      session.messages.forEach((m) => {
-        // check if should stop all stale messages
-        if (m.isError || new Date(m.date).getTime() < stopTiming) {
-          if (m.streaming) {
-            m.streaming = false;
-          }
-
-          if (m.content.length === 0) {
-            m.isError = true;
-            m.content = prettyObject({
-              error: true,
-              message: "empty response",
-            });
-          }
-        }
-      });
+      // A fork can contain a copied in-flight response with no local request.
+      recoverInterruptedStreams(session);
 
       // auto sync mask config from global config
       if (session.mask.syncGlobalConfig) {
@@ -2471,11 +2488,10 @@ function useChatInnerView() {
   };
 
   const deleteMessage = (msgId?: string) => {
-    chatStore.updateTargetSession(
-      session,
-      (session) =>
-        (session.messages = session.messages.filter((m) => m.id !== msgId)),
-    );
+    chatStore.updateTargetSession(session, (session) => {
+      if (!msgId) return;
+      removeChatMessage(session, msgId);
+    });
   };
 
   const onDelete = (msgId: string) => {
@@ -2539,7 +2555,11 @@ function useChatInnerView() {
     setIsLoading(true);
     const textContent = getMessageTextContent(userMessage);
     const images = getMessageImages(userMessage);
-    chatStore.onUserInput(textContent, images).then(() => setIsLoading(false));
+    chatStore
+      .onUserInput(textContent, images, false, {
+        openaiSearchInput: userMessage.openaiSearchInput ?? textContent,
+      })
+      .then(() => setIsLoading(false));
     // 只在非移动设备上聚焦输入框
     if (!isCompactScreen) {
       inputRef.current?.focus();
@@ -3035,14 +3055,6 @@ function useChatInnerView() {
     headerCurrentModelName,
     `${headerCurrentProviderName} · ${currentModelDetail}`,
   );
-  const getHeaderReasoningMaxOutputTokens = (
-    effort: OpenAIChatReasoningEffort,
-  ) =>
-    clampOpenAIResponsesMaxOutputTokens(
-      accessStore.openaiMaxOutputTokens ??
-        getMaxOutputTokensForReasoningEffort(effort),
-      headerCurrentModel,
-    );
   const selectHeaderModel = useCallback(
     (
       selected: string,
@@ -3101,13 +3113,17 @@ function useChatInnerView() {
           }),
         };
         session.mask.syncGlobalConfig = options.syncGlobalConfig ?? false;
-        if (model !== "gemini-2.0-flash-exp") {
+        if (
+          model !== "gemini-2.0-flash-exp" &&
+          !supportsOpenAIResponsesFunctionTools(session.mask.modelConfig)
+        ) {
           session.mask.plugin = [];
         }
       });
       if (options.closeMenu !== false) closeMobileModelSelector();
       if (options.restoreFocus !== false) restoreModelSelectorFocus();
-      if (options.announce !== false) showToast(model);
+      if (options.announce !== false)
+        showToast(selectedModelNotice(session.mask));
       announceComposerStatus(Locale.Chat.ModelMenu.ModelSelected(model));
       return true;
     },
@@ -3242,21 +3258,7 @@ function useChatInnerView() {
       return;
     }
     chatStore.updateTargetSession(session, (session) => {
-      session.mask.modelConfig.reasoningEffort = reasoningEffort;
-      session.mask.modelConfig.max_output_tokens =
-        getHeaderReasoningMaxOutputTokens(reasoningEffort);
-      session.mask.modelConfigMeta = {
-        ...(session.mask.modelConfigMeta ?? {}),
-        reasoningEffort: createConfigFieldMeta({
-          source: "conversation_override",
-          publicConfig: config.serverConfigSnapshot,
-        }),
-        max_output_tokens: createConfigFieldMeta({
-          source: "conversation_override",
-          publicConfig: config.serverConfigSnapshot,
-        }),
-      };
-      session.mask.syncGlobalConfig = false;
+      selectConversationEffort(session.mask, reasoningEffort);
     });
     showToast(reasoningLabels[reasoningEffort]);
     announceComposerStatus(
@@ -6138,7 +6140,12 @@ function useChatInnerView() {
                   const messageCopyStatus = isMessageCopied
                     ? `${messageLabel} ${Locale.Copy.Success}`
                     : "";
-                  const messageTextContent = getMessageTextContent(message);
+                  // Empty tool responses participate in the continuation hash.
+                  // Keep the interruption notice out of persisted model input.
+                  const messageTextContent =
+                    !isUser && message.isError && !message.content.length
+                      ? Locale.Error.OpenAIResponseIncomplete
+                      : getMessageTextContent(message);
                   const messageImages = getMessageImages(message);
                   const singleMessageImageLabel = getMessageImageLabel(0, 1);
 

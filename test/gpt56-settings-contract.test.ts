@@ -11,7 +11,7 @@ describe("Responses advanced Settings contract", () => {
     const publicConfig = read("app/utils/public-app-config.ts");
 
     expect(modelConfig).toContain("isOpenAIResponsesAdvancedModelConfig");
-    expect(modelConfig).toContain("{supportsAdvancedResponses && (");
+    expect(modelConfig).toContain("if (supportsAdvancedResponses)");
     for (const field of [
       "reasoningMode",
       "reasoningContext",
@@ -19,7 +19,7 @@ describe("Responses advanced Settings contract", () => {
       "promptCacheMode",
       "promptCacheKey",
     ]) {
-      expect(modelConfig).toMatch(new RegExp(`sourceText\\(\\s*"${field}"`));
+      expect(modelConfig).toContain(`field: "${field}"`);
       expect(modelConfig).toContain(`updateUnlocked([\"${field}\"]`);
       expect(publicConfig).toMatch(
         new RegExp(
@@ -40,11 +40,9 @@ describe("Responses advanced Settings contract", () => {
         ),
       );
     }
-    expect(
-      modelConfig.match(
-        /Locale\.Settings\.GPT56Capabilities\.ConfigSource\.Separator/g,
-      )?.length ?? 0,
-    ).toBeGreaterThanOrEqual(5);
+    expect(modelConfig).toContain("sourceText(item.field)");
+    expect(modelConfig).toContain("locked && <LockIcon");
+    expect(modelConfig).not.toContain("ConfigSource.Separator");
   });
 
   test("keeps both locales complete and warns against cache-key secrets", () => {

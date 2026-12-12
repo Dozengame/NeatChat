@@ -7634,10 +7634,10 @@ describe("Gemini visual migration shell", () => {
     expect(chat).toContain('styles["clear-context-tips"]');
     expect(chat).toContain('styles["clear-context-revert-btn"]');
     expect(chat).toMatch(
-      /chatStore\.updateTargetSession\(\s*session,\s*\(session\) => \(session\.clearContextIndex = undefined\),\s*\)/,
+      /chatStore\.updateTargetSession\(\s*session,\s*\(session\) =>\s*setContextBoundary\(session, false\),?\s*\)/,
     );
     expect(chat).toMatch(
-      /text=\{Locale\.Chat\.InputActions\.Clear\}[\s\S]*session\.clearContextIndex = session\.messages\.length;[\s\S]*requestAnimationFrame\(\(\) => props\.scrollToBottom\(\)\);[\s\S]*completeMobileAction\(\);/,
+      /text=\{Locale\.Chat\.InputActions\.Clear\}[\s\S]*setContextBoundary\(\s*session,\s*session\.clearContextIndex !== session\.messages\.length,\s*\);[\s\S]*requestAnimationFrame\(\(\) => props\.scrollToBottom\(\)\);[\s\S]*completeMobileAction\(\);/,
     );
     expect(chat).toMatch(
       /const clearContextScrollKeyRef = useRef<string \| null>\(null\);/,
@@ -23720,12 +23720,12 @@ describe("Gemini visual migration shell", () => {
     expect(settings).toMatch(
       /<div className=\{styles\["settings-stack"\]\}>[\s\S]*id="settings-section-general"[\s\S]*id="settings-section-dialog"[\s\S]*id="settings-section-data"[\s\S]*id="settings-section-model"[\s\S]*id="settings-section-advanced"/,
     );
-    expect(settings.indexOf("config.enableCustomInstructions")).toBeGreaterThan(
-      settings.indexOf('id="settings-section-dialog"'),
-    );
-    expect(settings.indexOf("config.enableCustomInstructions")).toBeLessThan(
-      settings.indexOf('id="settings-section-data"'),
-    );
+    expect(
+      settings.indexOf("checked={config.enableCustomInstructions}"),
+    ).toBeGreaterThan(settings.indexOf('id="settings-section-dialog"'));
+    expect(
+      settings.indexOf("checked={config.enableCustomInstructions}"),
+    ).toBeLessThan(settings.indexOf('id="settings-section-data"'));
 
     expect(pageBlock).toMatch(/height:\s*100%;/);
     expect(pageBlock).toMatch(/overflow:\s*hidden;/);
@@ -24719,6 +24719,13 @@ describe("Gemini visual migration shell", () => {
       /className=\{\s*styles\["custom-instructions-edit-button"\]\s*\}/,
     );
     expect(settings).toContain('styles["custom-instructions-modal-input"]');
+    expect(settings).toContain(
+      "aria-describedby={dialogInstructionsDescriptionId}",
+    );
+    expect(settings).toContain("id={dialogInstructionsDescriptionId}");
+    expect(settings).toContain(
+      "Locale.Settings.CustomInstructions.Content.UndoReset",
+    );
     expect(settings).toContain("defaultMax");
     expect(customActionsBlock).toMatch(/display:\s*flex;/);
     expect(customActionsBlock).toMatch(/justify-content:\s*flex-end;/);
@@ -24954,7 +24961,7 @@ describe("Gemini visual migration shell", () => {
     expect(modelConfig).toContain(
       'className={styles["select-compress-model"]}',
     );
-    expect(modelConfig).toContain('className={styles["summary-model-item"]}');
+    expect(modelConfig).toContain('className: styles["summary-model-item"]');
     expect(modelConfig).toContain("value={compressModelValue}");
     expect(modelConfig).toContain("ModalConfigValidator.model(model)");
     expect(modelConfig).toContain(

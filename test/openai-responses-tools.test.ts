@@ -6,9 +6,17 @@ import {
   getOpenAIResponsesStreamError,
   hasPendingResponsesToolRecovery,
   runOpenAIResponsesToolLoop,
+  sendOpenAIResponsesSseRound,
   type ResponsesRoundResult,
 } from "../app/client/platforms/openai-responses-tools";
 import Locale from "../app/locales";
+import { fetchEventSource } from "@fortaine/fetch-event-source";
+import { OpenAIRequestSizeError } from "../app/utils/openai-transport";
+
+jest.mock("@fortaine/fetch-event-source", () => ({
+  EventStreamContentType: "text/event-stream",
+  fetchEventSource: jest.fn(),
+}));
 
 const pluginTool = (name: string) => ({
   type: "function",
@@ -42,9 +50,256 @@ const TOOL_MODELS = [
   "gpt-6-luna",
   "gpt-6.1-sol",
   "gpt-6.1-terra",
+  "gpt-6.2-astra",
+  "gpt-6.2-sol",
+  "gpt-6.3-astra",
 ];
 
 describe("OpenAI Responses function tools", () => {
+  test.each(["missing", "id-only", "empty", "unfinished", "incomplete"])(
+    "does not dispatch provisional calls with a %s terminal",
+    async (kind) => {
+      const call = functionCall("pending", "save", "");
+      const collector = createResponsesRoundCollector();
+      collector.consume({
+        type: "response.output_item.added",
+        output_index: 0,
+        item: call,
+      });
+      collector.consume({
+        type: "response.function_call_arguments.done",
+        output_index: 0,
+        arguments: "{}",
+      });
+      if (kind === "missing") {
+        collector.consume({
+          type: "response.output_item.done",
+          output_index: 0,
+          item: { ...call, arguments: "{}" },
+        });
+      } else {
+        collector.consume({
+          type: "response.completed",
+          response: {
+            id: "resp",
+            ...(kind === "empty" ? { output: [] } : {}),
+            ...(kind === "unfinished"
+              ? {
+                  output: [{ ...call, arguments: "{}", status: "in_progress" }],
+                }
+              : {}),
+            ...(kind === "incomplete"
+              ? { status: "incomplete", output: [{ ...call, arguments: "{}" }] }
+              : {}),
+          },
+        });
+      }
+      const save = jest.fn();
+      const onError = jest.fn();
+      const onFinish = jest.fn();
+      const sendRound = jest.fn(async () => collector.complete());
+      await runOpenAIResponsesToolLoop({
+        initialPayload: { model: "gpt-6.3-astra", input: "Save" },
+        executors: { save },
+        controller: new AbortController(),
+        sendRound,
+        callbacks: { onError, onFinish },
+      });
+      expect(save).not.toHaveBeenCalled();
+      expect(sendRound).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onFinish).not.toHaveBeenCalled();
+    },
+  );
+
+  test("uses completed items once even with late deltas and a sparse terminal", () => {
+    const call = functionCall("saved", "save");
+    const collector = createResponsesRoundCollector();
+    collector.consume({
+      type: "response.output_item.done",
+      output_index: 0,
+      item: call,
+    });
+    collector.consume({
+      type: "response.function_call_arguments.delta",
+      output_index: 0,
+      delta: "{}",
+    });
+    collector.consume({
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { ...call, arguments: "" },
+    });
+    collector.consume({
+      type: "response.completed",
+      response: {
+        id: "resp",
+        output: [
+          {
+            type: "message",
+            id: "progress",
+            phase: "commentary",
+            content: [{ type: "output_text", text: "Checking" }],
+          },
+        ],
+      },
+    });
+    expect(collector.complete()).toMatchObject({
+      calls: [call],
+      output: [call, expect.objectContaining({ id: "progress" })],
+      text: "",
+    });
+  });
+
+  test.each([
+    [],
+    [
+      {
+        type: "message",
+        phase: "commentary",
+        content: [{ type: "output_text", text: "Wait" }],
+      },
+    ],
+  ])("rejects completed streams without a final answer %#", (...output) => {
+    const collector = createResponsesRoundCollector();
+    collector.consume({
+      type: "response.completed",
+      response: { id: "resp", output },
+    });
+    expect(() => collector.complete()).toThrow(
+      Locale.Error.OpenAIResponseIncomplete,
+    );
+  });
+
+  test("does not settle a blank answer with text from an earlier tool round", async () => {
+    const call = functionCall("started", "save");
+    const sendRound = jest
+      .fn()
+      .mockResolvedValueOnce({
+        id: "a",
+        output: [call],
+        calls: [call],
+        text: "Starting",
+      })
+      .mockResolvedValueOnce({ id: "b", output: [], calls: [], text: "  " });
+    const onFinish = jest.fn();
+    const onError = jest.fn();
+    const save = jest.fn(() => "saved");
+    await runOpenAIResponsesToolLoop({
+      initialPayload: { model: "gpt-6.3-astra", input: "save" },
+      executors: { save },
+      controller: new AbortController(),
+      sendRound,
+      callbacks: { onFinish, onError },
+    });
+    expect(onFinish).not.toHaveBeenCalled();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(
+      expect.any(Error),
+      expect.objectContaining({ openaiResponsesRecoveryPending: true }),
+    );
+  });
+
+  test("keeps explicit refusals and rejects unrelated progress", () => {
+    const collector = createResponsesRoundCollector();
+    collector.consume({
+      type: "response.completed",
+      response: {
+        id: "r",
+        output: [
+          {
+            type: "message",
+            phase: "commentary",
+            content: [{ type: "output_text", text: "Progress" }],
+          },
+          {
+            type: "message",
+            phase: "final_answer",
+            content: [{ type: "refusal", refusal: "I cannot." }],
+          },
+        ],
+      },
+    });
+    expect(collector.complete()).toMatchObject({
+      text: "I cannot.",
+      calls: [],
+    });
+  });
+
+  test("does not execute empty, non-object or schema-invalid arguments", async () => {
+    const save = jest.fn();
+    const { tools } = adaptPluginToolsForResponses([pluginTool("save")], {
+      save,
+    });
+    const outputs = await executeResponsesFunctionCalls({
+      calls: ["", "[]", "null", "{}", '{"city":5}'].map((args, i) =>
+        functionCall(String(i), "save", args),
+      ),
+      tools,
+      executors: { save },
+      signal: new AbortController().signal,
+      executedCalls: new Map(),
+    });
+    expect(save).not.toHaveBeenCalled();
+    expect(outputs).toHaveLength(5);
+    for (const output of outputs)
+      expect(output.output).toContain("invalid_arguments");
+  });
+
+  test("rejects an already recorded tool output when its call ID is sent again", async () => {
+    const save = jest.fn();
+    const call = functionCall("recorded", "save");
+    const onError = jest.fn();
+    await runOpenAIResponsesToolLoop({
+      initialPayload: {
+        model: "gpt-6.3-astra",
+        input: [
+          {
+            type: "function_call_output",
+            call_id: "recorded",
+            output: "saved",
+          },
+        ],
+      },
+      executors: { save },
+      controller: new AbortController(),
+      sendRound: async () => ({
+        id: "resp",
+        output: [call],
+        calls: [call],
+        text: "",
+      }),
+      callbacks: { onError },
+    });
+    expect(save).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  test("enforces the SSE body cap and localizes proxy deadlines", async () => {
+    await expect(
+      sendOpenAIResponsesSseRound({
+        url: "/api/openai/v1/responses",
+        headers: {},
+        payload: { model: "gpt-6.3-astra", input: "字".repeat(1_500_000) },
+        controller: new AbortController(),
+        timeoutMs: 290_000,
+      }),
+    ).rejects.toThrow(OpenAIRequestSizeError);
+    expect(fetchEventSource).not.toHaveBeenCalled();
+    expect(() =>
+      createResponsesRoundCollector().consume({
+        type: "error",
+        code: "upstream_timeout",
+      }),
+    ).toThrow(Locale.Error.OpenAIResponseTimeout);
+    await expect(
+      getOpenAIResponsesStreamError({ status: 504 } as Response),
+    ).resolves.toMatchObject({
+      name: "TimeoutError",
+      message: Locale.Error.OpenAIResponseTimeout,
+    });
+  });
+
   test("blocks direct function tools during a pending recovery turn", () => {
     expect(
       hasPendingResponsesToolRecovery([

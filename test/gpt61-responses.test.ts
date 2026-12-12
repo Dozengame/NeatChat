@@ -136,10 +136,17 @@ describe.each(OPENAI_GPT_61_MODELS)("%s compatibility", (model) => {
       expect(payload.text?.format).toEqual({ type: "json_object" });
       expect(payload.tools).toContainEqual({ type: "web_search" });
       expect(payload.include).toContain("reasoning.encrypted_content");
+      if (payload.reasoning?.effort !== effort) {
+        expect(() =>
+          enforceLockedOpenAIResponsesPolicy(
+            { model, reasoning: { effort } },
+            policy,
+          ),
+        ).toThrow("reasoning.effort");
+      }
       const outbound = enforceLockedOpenAIResponsesPolicy(
         {
           ...payload,
-          reasoning: { effort },
           temperature: 0.6,
           top_p: 0.8,
           logprobs: true,
@@ -259,7 +266,7 @@ describe.each(OPENAI_GPT_61_MODELS)("%s compatibility", (model) => {
         reasoningContext: context as "all_turns",
       };
       applyOpenAIResponsesModelConstraints(config);
-      expect(config.reasoningContext).toBe(context);
+      expect(config.reasoningContext).toBe(sol ? context : "auto");
       if (sol) {
         expect(build({ reasoningContext: context }).reasoning?.context).toBe(
           context,
