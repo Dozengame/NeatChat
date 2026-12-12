@@ -112,6 +112,13 @@
     overflow: hidden;
     background: var(--message-selector-panel-background);
     box-shadow: 0 12px 30px var(--message-selector-panel-shadow-color);
+    max-height: 45dvh;
+    overflow-y: auto;
+
+    p {
+      margin: 12px;
+      font-size: 14px;
+    }
 
     .message {
       display: flex;

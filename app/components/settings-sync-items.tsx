@@ -23,6 +23,8 @@ export function SyncItems() {
     return syncStore.cloudSync();
   }, [syncStore]);
 
+  const [operation, setOperation] = useState<"sync" | "export" | "import">();
+  const syncing = !!operation;
   const [showSyncConfigModal, setShowSyncConfigModal] = useState(false);
 
   const stateOverview = useMemo(() => {
@@ -39,6 +41,15 @@ export function SyncItems() {
 
   return (
     <div className={styles["settings-sync-surface"]}>
+      {operation && (
+        <p role="status">
+          {operation === "export"
+            ? Locale.Settings.Sync.Exporting
+            : operation === "import"
+            ? Locale.Settings.Sync.Importing
+            : Locale.Settings.Sync.Busy}
+        </p>
+      )}
       <List>
         <ListItem
           title={Locale.Settings.Sync.CloudState}
@@ -56,6 +67,7 @@ export function SyncItems() {
                 aria={Locale.Settings.Sync.CloudState + Locale.UI.Config}
                 className={styles["settings-sync-action-button"]}
                 icon={<ConfigIcon />}
+                disabled={syncing}
                 text={Locale.UI.Config}
                 onClick={() => {
                   setShowSyncConfigModal(true);
@@ -66,13 +78,16 @@ export function SyncItems() {
                   className={styles["settings-sync-action-button"]}
                   icon={<ResetIcon />}
                   text={Locale.UI.Sync}
+                  disabled={syncing}
                   onClick={async () => {
+                    setOperation("sync");
                     try {
                       await syncStore.sync();
                       showToast(Locale.Settings.Sync.Success);
-                    } catch (e) {
+                    } catch {
                       showToast(Locale.Settings.Sync.Fail);
-                      console.error("[Sync]", e);
+                    } finally {
+                      setOperation(undefined);
                     }
                   }}
                 />
@@ -83,26 +98,44 @@ export function SyncItems() {
 
         <ListItem
           title={Locale.Settings.Sync.LocalState}
-          subTitle={Locale.Settings.Sync.Overview(stateOverview)}
+          subTitle={
+            <span>
+              {Locale.Settings.Sync.Overview(stateOverview)}
+              <br />
+              {Locale.Settings.Sync.LocalHint}
+            </span>
+          }
         >
           <div className={styles["settings-sync-actions"]}>
             <div className={styles["settings-sync-action-cluster"]}>
               <IconButton
                 aria={Locale.Settings.Sync.LocalState + Locale.UI.Export}
                 className={styles["settings-sync-action-button"]}
-                icon={<UploadIcon />}
+                icon={<DownloadIcon />}
+                disabled={syncing}
                 text={Locale.UI.Export}
-                onClick={() => {
-                  syncStore.export();
+                onClick={async () => {
+                  setOperation("export");
+                  try {
+                    await syncStore.export();
+                  } finally {
+                    setOperation(undefined);
+                  }
                 }}
               />
               <IconButton
                 aria={Locale.Settings.Sync.LocalState + Locale.UI.Import}
                 className={styles["settings-sync-action-button"]}
-                icon={<DownloadIcon />}
+                icon={<UploadIcon />}
                 text={Locale.UI.Import}
-                onClick={() => {
-                  syncStore.import();
+                disabled={syncing}
+                onClick={async () => {
+                  setOperation("import");
+                  try {
+                    await syncStore.import();
+                  } finally {
+                    setOperation(undefined);
+                  }
                 }}
               />
             </div>

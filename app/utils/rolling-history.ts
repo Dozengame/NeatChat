@@ -33,6 +33,25 @@ export function hasClosedResponsesFunctionTrace(message: ChatMessage) {
   return Array.from(callIds).every((callId) => outputIds.has(callId));
 }
 
+export function isToolRetryBlocked(
+  messages: ChatMessage[],
+  requestIndex: number,
+) {
+  const request = messages[requestIndex];
+  if (!request || request.role !== "user") return false;
+  if (request.toolRetryBlocked) return true;
+  return messages.some(
+    (reply, index) =>
+      reply.role === "assistant" &&
+      (reply.replyTo
+        ? reply.replyTo === request.id
+        : index === requestIndex + 1) &&
+      (!!reply.tools?.length ||
+        !!reply.openaiResponsesRecoveryPending ||
+        hasClosedResponsesFunctionTrace(reply)),
+  );
+}
+
 export function includeInHistory(
   message: ChatMessage,
   index: number,

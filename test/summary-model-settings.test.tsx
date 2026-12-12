@@ -413,6 +413,28 @@ describe("Summary Model settings", () => {
     expect(markOverride).not.toHaveBeenCalled();
   });
 
+  test("disables image controls when their effective metadata is locked", () => {
+    render(
+      <ModelConfigList
+        modelConfig={{
+          ...DEFAULT_CONFIG.modelConfig,
+          model: "gpt-image-2" as ModelConfig["model"],
+        }}
+        modelConfigMeta={{
+          size: { source: "admin_forced", updatedAt: 1, locked: true },
+          quality: { source: "admin_forced", updatedAt: 1, locked: true },
+        }}
+        updateConfig={jest.fn()}
+      />,
+    );
+    expect(
+      screen.getByLabelText(Locale.Settings.ImageGeneration.Size),
+    ).toBeDisabled();
+    expect(
+      screen.getByLabelText(Locale.Settings.ImageGeneration.Quality),
+    ).toBeDisabled();
+  });
+
   test("does not claim unsupported WEBUI_LOCKED_FIELDS are enforced", () => {
     useAccessStore.setState({
       lockedFields: [

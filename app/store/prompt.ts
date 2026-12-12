@@ -12,6 +12,9 @@ export interface Prompt {
   createdAt: number;
 }
 
+export const NEW_PROMPT_DRAFT = "new-prompt";
+export type PromptDraft = Pick<Prompt, "title" | "content">;
+
 export const SearchService = {
   ready: false,
   builtinEngine: new Fuse<Prompt>([], { keys: ["title"] }),
@@ -51,22 +54,48 @@ export const SearchService = {
 export const usePromptStore = createPersistStore(
   {
     counter: 0,
+    favorites: [] as string[],
+    drafts: {} as Record<string, PromptDraft>,
     prompts: {} as Record<string, Prompt>,
   },
 
   (set, get) => ({
-    add(prompt: Prompt) {
-      const prompts = get().prompts;
-      prompt.id = nanoid();
-      prompt.isUser = true;
-      prompt.createdAt = Date.now();
-      prompts[prompt.id] = prompt;
+    toggleFavorite(id: string) {
+      const favorites = get().favorites;
+      set({
+        favorites: favorites.includes(id)
+          ? favorites.filter((item) => item !== id)
+          : [id, ...favorites],
+      });
+    },
 
-      set(() => ({
-        prompts: prompts,
-      }));
+    setDraft(id: string, draft?: PromptDraft) {
+      const drafts = { ...get().drafts };
+      if (draft) drafts[id] = draft;
+      else delete drafts[id];
+      set({ drafts });
+    },
 
-      return prompt.id!;
+    add(prompt: PromptDraft) {
+      const item = {
+        ...prompt,
+        id: nanoid(),
+        isUser: true,
+        createdAt: Date.now(),
+      };
+      SearchService.add(item);
+      set({ prompts: { ...get().prompts, [item.id]: item } });
+      return item.id;
+    },
+
+    restore(prompt: Prompt, favorite: boolean, draft?: PromptDraft) {
+      if (get().prompts[prompt.id]) return;
+      SearchService.add(prompt);
+      set({
+        prompts: { ...get().prompts, [prompt.id]: prompt },
+        favorites: favorite ? [prompt.id, ...get().favorites] : get().favorites,
+        drafts: draft ? { ...get().drafts, [prompt.id]: draft } : get().drafts,
+      });
     },
 
     get(id: string) {
@@ -80,7 +109,9 @@ export const usePromptStore = createPersistStore(
     },
 
     remove(id: string) {
-      const prompts = get().prompts;
+      const prompts = { ...get().prompts };
+      const drafts = { ...get().drafts };
+      delete drafts[id];
       delete prompts[id];
 
       Object.entries(prompts).some(([key, prompt]) => {
@@ -96,6 +127,8 @@ export const usePromptStore = createPersistStore(
       set(() => ({
         prompts,
         counter: get().counter + 1,
+        drafts,
+        favorites: get().favorites.filter((item) => item !== id),
       }));
     },
 
@@ -108,26 +141,25 @@ export const usePromptStore = createPersistStore(
     },
 
     updatePrompt(id: string, updater: (prompt: Prompt) => void) {
-      const prompt = get().prompts[id] ?? {
-        title: "",
-        content: "",
-        id,
-      };
-
-      SearchService.remove(id);
+      const current = get().prompts[id];
+      if (!current) return;
+      const prompt = { ...current };
       updater(prompt);
-      const prompts = get().prompts;
-      prompts[id] = prompt;
-      set(() => ({ prompts }));
+      SearchService.remove(id);
       SearchService.add(prompt);
+      set({ prompts: { ...get().prompts, [id]: prompt } });
     },
 
     search(text: string) {
-      if (text.length === 0) {
-        // return all rompts
-        return this.getUserPrompts().concat(SearchService.builtinPrompts);
-      }
-      return SearchService.search(text) as Prompt[];
+      const results = text
+        ? SearchService.search(text)
+        : this.getUserPrompts().concat(SearchService.builtinPrompts);
+      const favorites = new Set(get().favorites);
+      return favorites.size
+        ? results.sort(
+            (a, b) => Number(favorites.has(b.id)) - Number(favorites.has(a.id)),
+          )
+        : results;
     },
   }),
   {
@@ -140,7 +172,12 @@ export const usePromptStore = createPersistStore(
       };
 
       if (version < 3) {
-        Object.values(newState.prompts).forEach((p) => (p.id = nanoid()));
+        newState.prompts = Object.fromEntries(
+          Object.values(newState.prompts).map((p) => {
+            const id = nanoid();
+            return [id, { ...p, id }];
+          }),
+        );
       }
 
       return newState as any;
@@ -159,15 +196,16 @@ export const usePromptStore = createPersistStore(
       fetch(PROMPT_URL)
         .then((res) => res.json())
         .then((res) => {
-          let fetchPrompts = [res.en, res.tw, res.cn];
+          let fetchPrompts = ["en", "tw", "cn"];
           if (getLang() === "cn") {
             fetchPrompts = fetchPrompts.reverse();
           }
-          const builtinPrompts = fetchPrompts.map((promptList: PromptList) => {
+          const builtinPrompts = fetchPrompts.map((lang) => {
+            const promptList: PromptList = res[lang] ?? [];
             return promptList.map(
-              ([title, content]) =>
+              ([title, content], index) =>
                 ({
-                  id: nanoid(),
+                  id: `builtin:${lang}:${index}:${title}`,
                   title,
                   content,
                   createdAt: Date.now(),
@@ -180,9 +218,12 @@ export const usePromptStore = createPersistStore(
           const allPromptsForSearch = builtinPrompts
             .reduce((pre, cur) => pre.concat(cur), [])
             .filter((v) => !!v.title && !!v.content);
-          SearchService.count.builtin =
-            res.en.length + res.cn.length + res.tw.length;
+          SearchService.count.builtin = allPromptsForSearch.length;
           SearchService.init(allPromptsForSearch, userPrompts);
+          usePromptStore.setState((state) => ({ counter: state.counter + 1 }));
+        })
+        .catch(() => {
+          console.warn("[Prompts] Failed to load built-in prompts.");
         });
     },
   },

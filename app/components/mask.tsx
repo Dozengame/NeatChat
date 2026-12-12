@@ -25,7 +25,7 @@ import { ChatMessage, createMessage, useChatStore } from "../store/chat";
 import { ModelConfig, ModelType, useAppConfig } from "../store/config";
 import { MultimodalContent, ROLES } from "../client/types";
 import { Input, List, ListItem, Modal, Popover, Select } from "./ui-lib";
-import { showConfirm } from "./ui-lib-actions";
+import { showConfirm, showToast } from "./ui-lib-actions";
 import { AvatarPicker } from "./emoji";
 import { Avatar } from "./avatar";
 import Locale, { AllLangs, ALL_LANG_OPTIONS, getLang, Lang } from "../locales";
@@ -465,6 +465,35 @@ export function ContextPrompts(props: {
   );
 }
 
+export function isValidRolePreset(value: unknown): value is Partial<Mask> {
+  if (!value || typeof value !== "object") return false;
+  const item = value as Partial<Mask>;
+  if (typeof item.name !== "string" || !item.name.trim()) return false;
+  if (item.lang !== undefined && !AllLangs.includes(item.lang)) return false;
+  if (
+    item.modelConfig !== undefined &&
+    (!item.modelConfig || typeof item.modelConfig.model !== "string")
+  )
+    return false;
+  return (
+    item.context === undefined ||
+    (Array.isArray(item.context) &&
+      item.context.every(
+        (message) =>
+          message &&
+          ROLES.some((role) => role === message.role) &&
+          (typeof message.content === "string" ||
+            (Array.isArray(message.content) &&
+              message.content.every(
+                (part) =>
+                  (part?.type === "text" && typeof part.text === "string") ||
+                  (part?.type === "image_url" &&
+                    typeof part.image_url?.url === "string"),
+              ))),
+      ))
+  );
+}
+
 export function MaskPage() {
   const navigate = useNavigate();
 
@@ -479,9 +508,13 @@ export function MaskPage() {
       ? MASK_LANGUAGE_FILTER_ALL
       : filterLang ?? getLang();
 
+  const [category, setCategory] = useState<"all" | "mine" | "builtin">("all");
   const allMasks = maskStore
     .getAll()
-    .filter((m) => !filterLang || m.lang === filterLang);
+    .filter((m) => !filterLang || m.lang === filterLang)
+    .filter(
+      (m) => category === "all" || (category === "builtin") === !!m.builtin,
+    );
 
   const [searchText, setSearchText] = useState("");
   const normalizedSearchText = searchText.trim().toLowerCase();
@@ -502,27 +535,24 @@ export function MaskPage() {
   const closeMaskModal = () => setEditingMaskId(undefined);
 
   const downloadAll = () => {
-    downloadAs(JSON.stringify(masks.filter((v) => !v.builtin)), FileName.Masks);
+    downloadAs(JSON.stringify(Object.values(maskStore.masks)), FileName.Masks);
   };
 
-  const importFromFile = () => {
-    readFromFile().then((content) => {
-      try {
-        const importMasks = JSON.parse(content);
-        if (Array.isArray(importMasks)) {
-          for (const mask of importMasks) {
-            if (mask.name) {
-              maskStore.create(mask);
-            }
-          }
-          return;
-        }
-        //if the content is a single mask.
-        if (importMasks.name) {
-          maskStore.create(importMasks);
-        }
-      } catch {}
-    });
+  const importFromFile = async () => {
+    try {
+      const parsed = JSON.parse(await readFromFile());
+      const candidates = Array.isArray(parsed) ? parsed : [parsed];
+      if (!candidates.length || !candidates.every(isValidRolePreset)) {
+        showToast(Locale.Mask.Page.ImportError);
+        return;
+      }
+      candidates.forEach((item) => maskStore.create(item));
+      setCategory("mine");
+      clearSearch();
+      showToast(Locale.Mask.Page.Imported(candidates.length));
+    } catch {
+      showToast(Locale.Mask.Page.ImportError);
+    }
   };
 
   return (
@@ -545,7 +575,9 @@ export function MaskPage() {
                 bordered
                 onClick={downloadAll}
                 text={Locale.UI.Export}
-                aria={Locale.UI.Export}
+                aria={Locale.Mask.Page.ExportMine}
+                title={Locale.Mask.Page.ExportMine}
+                disabled={!Object.keys(maskStore.masks).length}
               />
             </div>
             <div className="window-action-button">
@@ -569,6 +601,27 @@ export function MaskPage() {
         </div>
 
         <div className={styles["mask-page-body"]}>
+          <p className={styles["mask-guide"]}>{Locale.Mask.Page.Guide}</p>
+          <div
+            className={styles["mask-categories"]}
+            role="group"
+            aria-label={Locale.Mask.Page.Category}
+          >
+            {(["all", "mine", "builtin"] as const).map((key) => (
+              <button
+                type="button"
+                key={key}
+                aria-pressed={category === key}
+                onClick={() => setCategory(key)}
+              >
+                {key === "all"
+                  ? Locale.Mask.Page.All
+                  : key === "mine"
+                  ? Locale.Mask.Page.Mine
+                  : Locale.Mask.Page.Builtin}
+              </button>
+            ))}
+          </div>
           <div className={styles["mask-filter"]}>
             <div className={styles["mask-search-box"]}>
               <input
@@ -594,6 +647,7 @@ export function MaskPage() {
             <Select
               className={styles["mask-filter-lang"]}
               value={filterValue}
+              aria-label={Locale.Settings.Lang.Name}
               onChange={(e) => {
                 const value = e.currentTarget.value;
                 if (value === MASK_LANGUAGE_FILTER_APP) {
@@ -624,6 +678,8 @@ export function MaskPage() {
               text={Locale.Mask.Page.Create}
               bordered
               onClick={() => {
+                setCategory("mine");
+                clearSearch();
                 const createdMask = maskStore.create();
                 setEditingMaskId(createdMask.id);
               }}
@@ -719,9 +775,10 @@ export function MaskPage() {
                 bordered
                 text={Locale.Mask.EditModal.Clone}
                 onClick={() => {
-                  navigate(Path.Masks);
-                  maskStore.create(editingMask);
-                  setEditingMaskId(undefined);
+                  const created = maskStore.create(editingMask);
+                  setCategory("mine");
+                  clearSearch();
+                  setEditingMaskId(created.id);
                 }}
               />,
             ]}

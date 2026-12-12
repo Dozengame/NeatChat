@@ -11,8 +11,12 @@ export class OpenAIRequestSizeError extends Error {
   }
 }
 
+export function remainingOpenAIRequestBytes(body: string): number {
+  return OPENAI_REQUEST_MAX_BYTES - new TextEncoder().encode(body).byteLength;
+}
+
 export function assertOpenAIRequestSize(body: string): void {
-  if (new TextEncoder().encode(body).byteLength > OPENAI_REQUEST_MAX_BYTES) {
+  if (remainingOpenAIRequestBytes(body) < 0) {
     throw new OpenAIRequestSizeError();
   }
 }

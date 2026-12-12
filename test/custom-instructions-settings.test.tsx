@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  within,
+  waitFor,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { Settings } from "../app/components/settings";
 import Locale from "../app/locales";
@@ -84,4 +90,44 @@ test("full-screen instructions update the count and restore personal text, inclu
     screen.getByLabelText(Locale.Settings.CustomInstructions.Enable.Title),
   );
   expect(screen.getByRole("button", { name: labels.Reset })).toBeDisabled();
+});
+
+test("search jumps to visible settings without matching private text and preserves new preferences", async () => {
+  useAppConfig.setState({
+    ...DEFAULT_CONFIG,
+    customInstructionsOverride: "PrivateNoteOnly",
+  });
+  render(
+    <MemoryRouter>
+      <Settings />
+    </MemoryRouter>,
+  );
+  const nav = within(
+    screen.getByRole("navigation", { name: Locale.Settings.Navigate }),
+  );
+  const search = nav.getByRole("searchbox");
+  fireEvent.change(search, { target: { value: "PrivateNoteOnly" } });
+  expect(nav.getByRole("status")).toHaveTextContent(Locale.Settings.FindEmpty);
+  fireEvent.change(search, {
+    target: { value: Locale.Settings.ImagePromptOptimization },
+  });
+  fireEvent.click(
+    nav.getByRole("button", { name: Locale.Settings.ImagePromptOptimization }),
+  );
+  const optimize = screen.getByRole("checkbox", {
+    name: Locale.Settings.ImagePromptOptimization,
+  });
+  await waitFor(() => expect(optimize).toHaveFocus());
+  expect(optimize).toBeChecked();
+  fireEvent.click(optimize);
+  fireEvent.change(screen.getByLabelText(Locale.Settings.WebSearch), {
+    target: { value: "off" },
+  });
+  expect(useAppConfig.getState()).toMatchObject({
+    webSearchMode: "off",
+    imagePromptOptimization: false,
+  });
+  expect(
+    screen.queryByLabelText(Locale.Settings.Prompt.Disable.Title),
+  ).not.toBeInTheDocument();
 });

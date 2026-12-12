@@ -13,6 +13,7 @@
 
 以下均为有日期的证据；旧模型能力、Git 范围、临时工具限制和任务候选不覆盖本次要求与现行规则。通过文件名或关键词定位，不按时间顺序预读。
 
+- [2026-12-12 · 多轮图片创作、全站体验和数据边界](iterations/2026-12-12-image-creation.md)
 - [2026-10-29 · GPT-6.1 兼容、图片上传与最终验收](iterations/2026-10-29-gpt61-compatibility.md)
 - [2026-09-23 · GPT-6 / Flare 升级、默认指令与配置迁移](iterations/2026-09-23-gpt6-flare-compatibility.md)
 - [2026-07-22 · 完整旧状态快照](iterations/2026-07-22-state-snapshot.md)

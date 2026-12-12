@@ -1444,3 +1444,20 @@
     opacity: 0.6;
   }
 }
+
+.market-notice {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  padding: 20px;
+  color: var(--black);
+}
+
+.config-fields {
+  border: none;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+}

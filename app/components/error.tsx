@@ -25,11 +25,13 @@ export class ErrorBoundary extends React.Component<any, IErrorBoundaryState> {
     this.setState({ hasError: true, error, info });
   }
 
-  clearAndSaveData() {
-    try {
-      useSyncStore.getState().export();
-    } finally {
-      useChatStore.getState().clearAllData();
+  async clearAndSaveData() {
+    const complete = await useSyncStore.getState().export();
+    if (
+      complete &&
+      (await showConfirm(Locale.Settings.Sync.ClearAfterExport))
+    ) {
+      await useChatStore.getState().clearAllData();
     }
   }
 
@@ -48,12 +50,8 @@ export class ErrorBoundary extends React.Component<any, IErrorBoundaryState> {
             <IconButton
               className="error-action-button"
               icon={<ResetIcon />}
-              text="Clear All Data"
-              onClick={async () => {
-                if (await showConfirm(Locale.Settings.Danger.Reset.Confirm)) {
-                  this.clearAndSaveData();
-                }
-              }}
+              text={Locale.Settings.Danger.Clear.Title}
+              onClick={() => void this.clearAndSaveData()}
               bordered
             />
           </div>

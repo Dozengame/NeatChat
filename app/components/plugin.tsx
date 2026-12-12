@@ -1,6 +1,7 @@
-import { useDebouncedCallback } from "use-debounce";
-import { useMemo, useRef, useState } from "react";
-import OpenAPIClientAxios from "openapi-client-axios";
+import { useEffect, useRef, useState } from "react";
+import OpenAPIClientAxios, {
+  type Document as ApiDefinition,
+} from "openapi-client-axios";
 import yaml from "js-yaml";
 import { PLUGINS_REPO_URL } from "../constant";
 import { IconButton } from "./button";
@@ -17,12 +18,35 @@ import ConfirmIcon from "../icons/confirm.svg";
 import ReloadIcon from "../icons/reload.svg";
 import GithubIcon from "../icons/github.svg";
 
-import { Plugin, usePluginStore, FunctionToolService } from "../store/plugin";
+import {
+  createEmptyPlugin,
+  usePluginStore,
+  FunctionToolService,
+} from "../store/plugin";
 import { PasswordInput, List, ListItem, Modal } from "./ui-lib";
 import { showConfirm, showToast } from "./ui-lib-actions";
 import Locale from "../locales";
 import { useNavigate } from "react-router-dom";
 import clsx from "clsx";
+
+function isApiDefinition(value: unknown): value is ApiDefinition {
+  if (!value || typeof value !== "object") return false;
+  return (
+    "openapi" in value &&
+    typeof value.openapi === "string" &&
+    value.openapi.startsWith("3.") &&
+    "paths" in value &&
+    !!value.paths &&
+    typeof value.paths === "object" &&
+    "info" in value &&
+    !!value.info &&
+    typeof value.info === "object" &&
+    "title" in value.info &&
+    typeof value.info.title === "string" &&
+    "version" in value.info &&
+    typeof value.info.version === "string"
+  );
+}
 
 export function PluginPage() {
   return usePluginPageView();
@@ -33,108 +57,138 @@ function usePluginPageView() {
   const pluginStore = usePluginStore();
 
   const allPlugins = pluginStore.getAll();
-  const [searchPlugins, setSearchPlugins] = useState<Plugin[]>([]);
-  const [searchText, setSearchText] = useState("");
-  const plugins = searchText.length > 0 ? searchPlugins : allPlugins;
-
-  // refactored already, now it accurate
-  const onSearch = (text: string) => {
-    setSearchText(text);
-    if (text.length > 0) {
-      const result = allPlugins.filter(
-        (m) => m?.title.toLowerCase().includes(text.toLowerCase()),
-      );
-      setSearchPlugins(result);
-    } else {
-      setSearchPlugins(allPlugins);
-    }
-  };
+  const [searchText, onSearch] = useState("");
+  const plugins = allPlugins.filter((item) =>
+    item.title.toLowerCase().includes(searchText.trim().toLowerCase()),
+  );
   const clearSearch = () => onSearch("");
-
+  const [draft, setDraft] = useState<ReturnType<typeof createEmptyPlugin>>();
   const [editingPluginId, setEditingPluginId] = useState<string | undefined>();
-  const editingPlugin = pluginStore.get(editingPluginId);
+  const editingPlugin = draft ?? pluginStore.get(editingPluginId);
   const editingPluginTool = FunctionToolService.get(editingPlugin?.id);
   const editingPluginTools = editingPluginTool?.tools ?? [];
-  const closePluginModal = () => setEditingPluginId(undefined);
-
-  const onChangePlugin = useDebouncedCallback((editingPlugin, e) => {
-    const content = e.target.innerText;
-    try {
-      const api = new OpenAPIClientAxios({
-        definition: yaml.load(content) as any,
-      });
-      api
-        .init()
-        .then(() => {
-          if (content != editingPlugin.content) {
-            pluginStore.updatePlugin(editingPlugin.id, (plugin) => {
-              plugin.content = content;
-              const tool = FunctionToolService.add(plugin, true);
-              plugin.title = tool.api.definition.info.title;
-              plugin.version = tool.api.definition.info.version;
-            });
-          }
-        })
-        .catch((e) => {
-          console.error(e);
-          showToast(Locale.Plugin.EditModal.Error);
-        });
-    } catch (e) {
-      console.error(e);
-      showToast(Locale.Plugin.EditModal.Error);
-    }
-  }, 100).bind(null, editingPlugin);
-
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const request = useRef<AbortController>();
   const loadUrlRef = useRef("");
-  const editingPluginContent = editingPlugin?.content;
-  const pluginContentPreview = useMemo(
-    () => (
-      <div
-        className={clsx("markdown-body", pluginStyles["plugin-content"])}
-        dir="auto"
-      >
-        <pre>
+  useEffect(() => () => request.current?.abort(), []);
+  const closePluginModal = () => {
+    request.current?.abort();
+    loadUrlRef.current = "";
+    setLoading(false);
+    setError("");
+    setDraft(undefined);
+    setEditingPluginId(undefined);
+  };
+
+  function saveDefinition(content: string) {
+    if (!editingPlugin || editingPlugin.builtin) return;
+    if (editingPlugin.content === content) {
+      setError("");
+      return;
+    }
+    try {
+      const definition = yaml.load(content);
+      if (!isApiDefinition(definition)) throw new Error();
+      const api = new OpenAPIClientAxios({ definition });
+      api.initSync();
+      const { title, version } = api.definition.info;
+      if (!title || !version || !api.getOperations().length) throw new Error();
+      const plugin = { ...editingPlugin, content, title, version };
+      // A changed schema may redirect requests. Credentials need to be re-entered.
+      if (plugin.authToken) {
+        plugin.authToken = "";
+        showToast(Locale.Plugin.Reenter);
+      }
+      FunctionToolService.add(plugin, true);
+      if (draft) {
+        const createdPlugin = pluginStore.create(plugin);
+        setDraft(undefined);
+        setEditingPluginId(createdPlugin.id);
+      } else {
+        pluginStore.updatePlugin(editingPlugin.id, (item) =>
+          Object.assign(item, plugin),
+        );
+      }
+      setError("");
+      showToast(Locale.Plugin.Saved);
+    } catch {
+      setError(Locale.Plugin.EditModal.Error);
+    }
+  }
+
+  const onChangePlugin = (event: React.FocusEvent<HTMLElement>) => {
+    saveDefinition(event.currentTarget.innerText);
+  };
+  const pluginContentPreview = (
+    <div
+      className={clsx("markdown-body", pluginStyles["plugin-content"])}
+      dir="auto"
+    >
+      <pre>
+        {editingPlugin?.builtin || loading ? (
+          <code>{editingPlugin?.content}</code>
+        ) : (
           <code
             contentEditable={true}
             suppressContentEditableWarning
+            role="textbox"
+            aria-label={Locale.Plugin.EditModal.Content}
+            aria-multiline="true"
             onBlur={onChangePlugin}
+            onPaste={(event) => {
+              event.preventDefault();
+              document.execCommand(
+                "insertText",
+                false,
+                event.clipboardData.getData("text/plain"),
+              );
+            }}
           >
-            {editingPluginContent}
+            {editingPlugin?.content || "\n"}
           </code>
-        </pre>
-      </div>
-    ),
-    [editingPluginContent, onChangePlugin],
+        )}
+      </pre>
+    </div>
   );
-  const loadFromUrl = (loadUrl: string) =>
-    fetch(loadUrl)
-      .catch((e) => {
-        const p = new URL(loadUrl);
-        return fetch(`/api/proxy/${p.pathname}?${p.search}`, {
-          headers: {
-            "X-Base-URL": p.origin,
-          },
+
+  const loadFromUrl = async (value: string) => {
+    if (loading || !editingPlugin || editingPlugin.builtin) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setLoading(true);
+    setError("");
+    try {
+      const url = new URL(value.trim());
+      if (
+        !["http:", "https:"].includes(url.protocol) ||
+        url.username ||
+        url.password
+      )
+        throw new Error();
+      const options = {
+        signal: controller.signal,
+        credentials: "omit" as const,
+      };
+      let response: Response;
+      try {
+        response = await fetch(url, options);
+      } catch {
+        if (controller.signal.aborted) return;
+        response = await fetch("/api/proxy" + url.pathname + url.search, {
+          signal: controller.signal,
+          headers: { "X-Base-URL": url.origin },
         });
-      })
-      .then((res) => res.text())
-      .then((content) => {
-        try {
-          return JSON.stringify(JSON.parse(content), null, "  ");
-        } catch (e) {
-          return content;
-        }
-      })
-      .then((content) => {
-        pluginStore.updatePlugin(editingPlugin.id, (plugin) => {
-          plugin.content = content;
-          const tool = FunctionToolService.add(plugin, true);
-          plugin.title = tool.api.definition.info.title;
-          plugin.version = tool.api.definition.info.version;
-        });
-      })
-      .catch((e) => {
-        showToast(Locale.Plugin.EditModal.Error);
-      });
+      }
+      if (!response.ok) throw new Error();
+      const content = await response.text();
+      if (!controller.signal.aborted) saveDefinition(content);
+    } catch {
+      if (!controller.signal.aborted) setError(Locale.Plugin.LoadFailed);
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
+    }
+  };
 
   return (
     <ErrorBoundary>
@@ -204,8 +258,7 @@ function usePluginPageView() {
               text={Locale.Plugin.Page.Create}
               bordered
               onClick={() => {
-                const createdPlugin = pluginStore.create();
-                setEditingPluginId(createdPlugin.id);
+                setDraft(createEmptyPlugin());
               }}
             />
           </div>
@@ -282,112 +335,146 @@ function usePluginPageView() {
                 text={Locale.UI.Confirm}
                 key="export"
                 bordered
-                onClick={() => setEditingPluginId("")}
+                disabled={!!error || loading || !!draft}
+                onClick={closePluginModal}
               />,
             ]}
           >
             <div className={pluginStyles["plugin-edit-modal"]}>
-              <List>
-                <ListItem
-                  className={pluginStyles["plugin-auth-row"]}
-                  title={Locale.Plugin.EditModal.Auth}
-                >
-                  <select
-                    value={editingPlugin?.authType}
-                    onChange={(e) => {
-                      pluginStore.updatePlugin(editingPlugin.id, (plugin) => {
-                        plugin.authType = e.target.value;
-                      });
-                    }}
-                  >
-                    <option value="">{Locale.Plugin.Auth.None}</option>
-                    <option value="bearer">{Locale.Plugin.Auth.Bearer}</option>
-                    <option value="basic">{Locale.Plugin.Auth.Basic}</option>
-                    <option value="custom">{Locale.Plugin.Auth.Custom}</option>
-                  </select>
-                </ListItem>
-                {["bearer", "basic", "custom"].includes(
-                  editingPlugin.authType as string,
-                ) && (
+              <p>{Locale.Plugin.Trust}</p>
+              {loading && <p role="status">{Locale.Plugin.Loading}</p>}
+              {error && <p role="alert">{error}</p>}
+              {!draft && (
+                <List>
                   <ListItem
                     className={pluginStyles["plugin-auth-row"]}
-                    title={Locale.Plugin.Auth.Location}
+                    title={Locale.Plugin.EditModal.Auth}
                   >
                     <select
-                      value={editingPlugin?.authLocation}
+                      aria-label={Locale.Plugin.EditModal.Auth}
+                      disabled={loading}
+                      value={editingPlugin?.authType || ""}
                       onChange={(e) => {
                         pluginStore.updatePlugin(editingPlugin.id, (plugin) => {
-                          plugin.authLocation = e.target.value;
+                          plugin.authType = e.target.value;
+                          if (!plugin.authType) plugin.authToken = "";
                         });
                       }}
                     >
-                      <option value="header">
-                        {Locale.Plugin.Auth.LocationHeader}
+                      <option value="">{Locale.Plugin.Auth.None}</option>
+                      <option value="bearer">
+                        {Locale.Plugin.Auth.Bearer}
                       </option>
-                      <option value="query">
-                        {Locale.Plugin.Auth.LocationQuery}
-                      </option>
-                      <option value="body">
-                        {Locale.Plugin.Auth.LocationBody}
+                      <option value="basic">{Locale.Plugin.Auth.Basic}</option>
+                      <option value="custom">
+                        {Locale.Plugin.Auth.Custom}
                       </option>
                     </select>
                   </ListItem>
-                )}
-                {editingPlugin.authType == "custom" && (
-                  <ListItem
-                    className={pluginStyles["plugin-auth-row"]}
-                    title={Locale.Plugin.Auth.CustomHeader}
-                  >
-                    <input
-                      type="text"
-                      aria-label={Locale.Plugin.Auth.CustomHeader}
-                      value={editingPlugin?.authHeader}
-                      onChange={(e) => {
-                        pluginStore.updatePlugin(editingPlugin.id, (plugin) => {
-                          plugin.authHeader = e.target.value;
-                        });
-                      }}
-                    ></input>
-                  </ListItem>
-                )}
-                {["bearer", "basic", "custom"].includes(
-                  editingPlugin.authType as string,
-                ) && (
-                  <ListItem
-                    className={pluginStyles["plugin-auth-row"]}
-                    title={Locale.Plugin.Auth.Token}
-                  >
-                    <PasswordInput
-                      aria={Locale.Plugin.Auth.Token}
-                      type="text"
-                      value={editingPlugin?.authToken}
-                      onChange={(e) => {
-                        pluginStore.updatePlugin(editingPlugin.id, (plugin) => {
-                          plugin.authToken = e.currentTarget.value;
-                        });
-                      }}
-                    ></PasswordInput>
-                  </ListItem>
-                )}
-              </List>
+                  {["bearer", "basic", "custom"].includes(
+                    editingPlugin.authType as string,
+                  ) && (
+                    <ListItem
+                      className={pluginStyles["plugin-auth-row"]}
+                      title={Locale.Plugin.Auth.Location}
+                    >
+                      <select
+                        aria-label={Locale.Plugin.Auth.Location}
+                        disabled={loading}
+                        value={editingPlugin?.authLocation || "header"}
+                        onChange={(e) => {
+                          pluginStore.updatePlugin(
+                            editingPlugin.id,
+                            (plugin) => {
+                              plugin.authLocation = e.target.value;
+                            },
+                          );
+                        }}
+                      >
+                        <option value="header">
+                          {Locale.Plugin.Auth.LocationHeader}
+                        </option>
+                        <option value="query">
+                          {Locale.Plugin.Auth.LocationQuery}
+                        </option>
+                        <option value="body">
+                          {Locale.Plugin.Auth.LocationBody}
+                        </option>
+                      </select>
+                    </ListItem>
+                  )}
+                  {editingPlugin.authType == "custom" && (
+                    <ListItem
+                      className={pluginStyles["plugin-auth-row"]}
+                      title={Locale.Plugin.Auth.CustomHeader}
+                    >
+                      <input
+                        type="text"
+                        aria-label={Locale.Plugin.Auth.CustomHeader}
+                        disabled={loading}
+                        value={editingPlugin?.authHeader || ""}
+                        onChange={(e) => {
+                          pluginStore.updatePlugin(
+                            editingPlugin.id,
+                            (plugin) => {
+                              plugin.authHeader = e.target.value;
+                            },
+                          );
+                        }}
+                      ></input>
+                    </ListItem>
+                  )}
+                  {["bearer", "basic", "custom"].includes(
+                    editingPlugin.authType as string,
+                  ) && (
+                    <ListItem
+                      className={pluginStyles["plugin-auth-row"]}
+                      title={Locale.Plugin.Auth.Token}
+                    >
+                      <PasswordInput
+                        aria={Locale.Plugin.Auth.Token}
+                        type="text"
+                        disabled={loading}
+                        value={editingPlugin?.authToken || ""}
+                        onChange={(e) => {
+                          pluginStore.updatePlugin(
+                            editingPlugin.id,
+                            (plugin) => {
+                              plugin.authToken = e.currentTarget.value;
+                            },
+                          );
+                        }}
+                      ></PasswordInput>
+                    </ListItem>
+                  )}
+                </List>
+              )}
               <List>
-                <ListItem title={Locale.Plugin.EditModal.Content}>
-                  <div className={pluginStyles["plugin-schema"]}>
-                    <input
-                      type="text"
-                      aria-label={Locale.Plugin.EditModal.Content}
-                      onInput={(e) => {
-                        loadUrlRef.current = e.currentTarget.value;
-                      }}
-                    ></input>
-                    <IconButton
-                      icon={<ReloadIcon />}
-                      text={Locale.Plugin.EditModal.Load}
-                      bordered
-                      onClick={() => loadFromUrl(loadUrlRef.current)}
-                    />
-                  </div>
-                </ListItem>
+                {!editingPlugin.builtin && (
+                  <ListItem
+                    title={Locale.Plugin.EditModal.Content}
+                    subTitle={Locale.Plugin.Hint}
+                  >
+                    <div className={pluginStyles["plugin-schema"]}>
+                      <input
+                        type="text"
+                        disabled={loading}
+                        placeholder="https://"
+                        aria-label={Locale.Plugin.EditModal.Load}
+                        onInput={(e) => {
+                          loadUrlRef.current = e.currentTarget.value;
+                        }}
+                      ></input>
+                      <IconButton
+                        icon={<ReloadIcon />}
+                        text={Locale.Plugin.EditModal.Load}
+                        disabled={loading}
+                        bordered
+                        onClick={() => loadFromUrl(loadUrlRef.current)}
+                      />
+                    </div>
+                  </ListItem>
+                )}
                 <ListItem subTitle={pluginContentPreview}></ListItem>
                 <ListItem
                   className={pluginStyles["plugin-tools-preview"]}

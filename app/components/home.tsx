@@ -11,6 +11,8 @@ import {
   useSyncExternalStore,
 } from "react";
 import styles from "./home.module.scss";
+import startupStyles from "./startup-error.module.scss";
+import { IconButton } from "./button";
 
 import { useCompactScreen } from "../utils";
 
@@ -396,6 +398,22 @@ function Screen() {
     validateAccessCode,
   ]);
 
+  if (shouldWaitForServerConfig && accessStore.serverConfigError) {
+    return (
+      <main className={startupStyles.screen}>
+        <div role="alert">
+          <h1>{Locale.Startup.ConfigFailed}</h1>
+          <p>{Locale.Startup.ConfigHint}</p>
+        </div>
+        <IconButton
+          type="primary"
+          text={Locale.Startup.Retry}
+          onClick={() => void accessStore.fetch(true)}
+        />
+      </main>
+    );
+  }
+
   if (!accessStore._hasHydrated || shouldWaitForServerConfig) {
     return <Loading />;
   }
@@ -438,14 +456,14 @@ function useLoadData() {
     (state) => state.accessCodeValidatedAt,
   );
   const needCode = useAccessStore((state) => state.needCode);
+  const configReady = useAccessStore((state) => state.hasFetchedServerConfig());
   const clientConfig = useMemo(() => getClientConfig(), []);
 
   useEffect(() => {
     const accessStore = useAccessStore.getState();
     if (
       !clientConfig?.isApp &&
-      accessStore.enabledAccessControl() &&
-      !accessStore.hasValidAccessCode()
+      (!configReady || (needCode && !accessStore.hasValidAccessCode()))
     ) {
       return;
     }
@@ -464,7 +482,13 @@ function useLoadData() {
     return () => {
       cancelled = true;
     };
-  }, [accessCodeValidatedAt, clientConfig?.isApp, needCode, providerName]);
+  }, [
+    accessCodeValidatedAt,
+    clientConfig?.isApp,
+    configReady,
+    needCode,
+    providerName,
+  ]);
 }
 
 export function Home() {

@@ -190,6 +190,7 @@ export type OpenAIRequestPurpose =
   | "chat"
   | "title"
   | "summary"
+  | "image-brief"
   | "test"
   | "continuation";
 
@@ -1486,6 +1487,7 @@ function getSearchIntentText(input?: string) {
 
 export function getOpenAIWebSearchMode(
   input?: string,
+  preference: "auto" | "on" | "off" = "auto",
 ): OpenAIResponsesWebSearchMode | undefined {
   const text = getSearchIntentText(input);
   if (!text) return;
@@ -1507,7 +1509,8 @@ export function getOpenAIWebSearchMode(
     /\b(?:only use|use only)\s+(?:(?:the|my|this|these|your|our)\s+)?(?:attached|uploaded|provided|local|attachments?|(?:files?|text|documents?|data)\s+(?:above|below|provided|I (?:sent|attached|provided)))\b/i.test(
       text,
     );
-  if (offline || localOnly) return;
+  if (offline || localOnly || preference === "off") return;
+  if (preference === "on") return "required";
 
   const explicit =
     /(?:^|[，。！？：；、,\s]|请|帮我|需要|务必|可以|直接|先|再|允许|通过|使用|必须)联网(?:$|[，。！？：；、,\s]|搜|查|检索|核|寻找|获取|收集|确认|验证|看|了解|回答|分析|研究|帮我)|上网查|搜索一下|查一下网络/.test(

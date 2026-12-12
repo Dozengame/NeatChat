@@ -59,6 +59,7 @@ import { InputRange } from "./input-range";
 import { useNavigate } from "react-router-dom";
 import { getClientConfig } from "../config/client";
 import { createConfigFieldMeta } from "../utils/public-app-config";
+import { SettingsNavigator, ExtensionLinks } from "./settings-navigation";
 import { UserPromptModal } from "./settings-user-prompt-modal";
 import { DangerItems } from "./settings-danger-items";
 import { SyncItems } from "./settings-sync-items";
@@ -75,7 +76,7 @@ function SettingsSection(props: {
   children: ReactNode;
 }) {
   return (
-    <section id={props.id} className={styles["settings-section"]}>
+    <section tabIndex={-1} id={props.id} className={styles["settings-section"]}>
       <div className={styles["settings-section-head"]}>
         <h2>{props.title}</h2>
         <p>{props.description}</p>
@@ -324,6 +325,7 @@ function useSettingsView() {
       subTitle={Locale.Settings.Access.AccessCode.SubTitle}
     >
       <PasswordInput
+        aria-label={Locale.Settings.Access.AccessCode.Title}
         value={accessStore.accessCode}
         type="text"
         placeholder={Locale.Settings.Access.AccessCode.Placeholder}
@@ -1033,6 +1035,7 @@ function useSettingsView() {
           />
         </div>
 
+        <SettingsNavigator />
         <div className={styles["settings"]}>
           <div className={styles["settings-stack"]}>
             <SettingsSection
@@ -1073,7 +1076,7 @@ function useSettingsView() {
                       value={config.theme}
                       options={Object.values(Theme).map((v) => ({
                         value: v,
-                        label: v,
+                        label: Locale.Chat.InputActions.Theme[v],
                       }))}
                       onChange={(value) => {
                         updateConfig(
@@ -1224,6 +1227,46 @@ function useSettingsView() {
                           (config) =>
                             (config.enableCodeFold = e.currentTarget.checked),
                         )
+                      }
+                    />
+                  </ListItem>
+
+                  <ListItem
+                    className={styles["settings-preference-item"]}
+                    title={Locale.Settings.WebSearch}
+                    subTitle={Locale.Settings.WebSearchHint}
+                  >
+                    <SettingsSelect
+                      className={styles["settings-preference-select"]}
+                      ariaLabel={Locale.Settings.WebSearch}
+                      value={config.webSearchMode}
+                      options={(["auto", "on", "off"] as const).map(
+                        (value) => ({
+                          value,
+                          label: Locale.Settings.WebSearchModes[value],
+                        }),
+                      )}
+                      onChange={(value) =>
+                        updateConfig((state) => {
+                          state.webSearchMode = value;
+                        })
+                      }
+                    />
+                  </ListItem>
+                  <ListItem
+                    className={styles["settings-preference-item"]}
+                    title={Locale.Settings.ImagePromptOptimization}
+                    subTitle={Locale.Settings.ImagePromptHint}
+                  >
+                    <input
+                      type="checkbox"
+                      aria-label={Locale.Settings.ImagePromptOptimization}
+                      checked={config.imagePromptOptimization}
+                      onChange={(event) =>
+                        updateConfig((state) => {
+                          state.imagePromptOptimization =
+                            event.currentTarget.checked;
+                        })
                       }
                     />
                   </ListItem>
@@ -1444,25 +1487,6 @@ function useSettingsView() {
                 <List className={styles["settings-preference-list"]}>
                   <ListItem
                     className={styles["settings-preference-item"]}
-                    title={Locale.Settings.Prompt.Disable.Title}
-                    subTitle={Locale.Settings.Prompt.Disable.SubTitle}
-                  >
-                    <input
-                      aria-label={Locale.Settings.Prompt.Disable.Title}
-                      type="checkbox"
-                      checked={config.disablePromptHint}
-                      onChange={(e) =>
-                        updateConfig(
-                          (config) =>
-                            (config.disablePromptHint =
-                              e.currentTarget.checked),
-                        )
-                      }
-                    ></input>
-                  </ListItem>
-
-                  <ListItem
-                    className={styles["settings-preference-item"]}
                     title={Locale.Settings.Prompt.List}
                     subTitle={Locale.Settings.Prompt.ListCount(
                       builtinCount,
@@ -1570,6 +1594,10 @@ function useSettingsView() {
               </div>
 
               <List>
+                <ListItem
+                  title={Locale.Settings.DefaultModel}
+                  subTitle={Locale.Settings.DefaultModelHint}
+                />
                 <ModelConfigList
                   modelConfig={config.modelConfig}
                   modelConfigMeta={config.modelConfigMeta}
@@ -1591,6 +1619,7 @@ function useSettingsView() {
               title={Locale.Settings.Sections.Advanced.Title}
               description={Locale.Settings.Sections.Advanced.Description}
             >
+              <ExtensionLinks />
               <DangerItems />
             </SettingsSection>
           </div>

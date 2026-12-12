@@ -1,7 +1,15 @@
 /* eslint-disable @next/next/no-img-element */
-import { ChatMessage, useChatStore } from "../store/chat";
+import { type ChatMessage, useChatStore } from "../store/chat";
 import { useAppConfig } from "../store/config";
 import Locale from "../locales";
+import { ConversationCopy as labels } from "../locales/conversations";
+import {
+  exportChoices,
+  selectExportMessages,
+  exportJson,
+  exportMarkdown,
+  shareText,
+} from "./conversation-content";
 import styles from "./exporter.module.scss";
 import { List, ListItem, Modal, Select } from "./ui-lib";
 import { showImageModal, showModal, showToast } from "./ui-lib-actions";
@@ -19,30 +27,19 @@ import ShareIcon from "../icons/share.svg";
 import NeatIcon from "../icons/neat.svg";
 
 import DownloadIcon from "../icons/download.svg";
-import {
-  forwardRef,
-  useImperativeHandle,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useMemo, useRef, useState } from "react";
 import { MessageSelector, useMessageSelector } from "./message-selector";
-import dynamic from "next/dynamic";
+import { Markdown } from "./markdown";
 import Image from "next/image";
 
 import { toBlob, toPng } from "html-to-image";
 
-import { prettyObject } from "../utils/format";
-import { EXPORT_MESSAGE_CLASS_NAME } from "../constant";
 import { getClientConfig } from "../config/client";
-import { type ClientApi, getClientApi } from "../client/api";
+import { getClientApi } from "../client/api";
 import { getMessageTextContent } from "../utils";
 import clsx from "clsx";
+import { shallow } from "zustand/shallow";
 import { MaskAvatar } from "./mask";
-
-const Markdown = dynamic(async () => (await import("./markdown")).Markdown, {
-  loading: () => <LoadingIcon />,
-});
 
 const EXPORT_STEPS = [
   {
@@ -61,22 +58,7 @@ type ExportFormat = (typeof EXPORT_FORMATS)[number];
 export function ExportMessageModal(props: { onClose: () => void }) {
   return (
     <div className="modal-mask">
-      <Modal
-        title={Locale.Export.Title}
-        onClose={props.onClose}
-        footer={
-          <div
-            style={{
-              width: "100%",
-              textAlign: "center",
-              fontSize: 14,
-              opacity: 0.5,
-            }}
-          >
-            {Locale.Exporter.Description.Title}
-          </div>
-        }
-      >
+      <Modal title={Locale.Export.Title} onClose={props.onClose}>
         <div style={{ minHeight: "40vh" }}>
           <MessageExporter />
         </div>
@@ -112,7 +94,12 @@ function Steps<
     name: string;
     value: string;
   }[],
->(props: { steps: T; onStepChange?: (index: number) => void; index: number }) {
+>(props: {
+  steps: T;
+  canPreview: boolean;
+  onStepChange?: (index: number) => void;
+  index: number;
+}) {
   const steps = props.steps;
   const stepCount = steps.length;
 
@@ -132,6 +119,8 @@ function Steps<
             <button
               type="button"
               key={step.value}
+              aria-current={i === props.index ? "step" : undefined}
+              disabled={i === 1 && !props.canPreview}
               className={clsx("clickable", styles["step"], {
                 [styles["step-finished"]]: i <= props.index,
                 [styles["step-current"]]: i === props.index,
@@ -156,7 +145,7 @@ function MessageExporter() {
 
   const [exportConfig, setExportConfig] = useState({
     format: "image" as ExportFormat,
-    includeContext: true,
+    includeContext: false,
   });
 
   function updateExportConfig(updater: (config: typeof exportConfig) => void) {
@@ -165,37 +154,25 @@ function MessageExporter() {
     setExportConfig(config);
   }
 
-  const chatStore = useChatStore();
-  const session = chatStore.currentSession();
-  const initialSelection = useMemo(() => {
-    const selectableIds: string[] = [];
-    session.messages.forEach((message, index) => {
-      if (!message.id || !getMessageTextContent(message).trim()) return;
-      const nextMessage = session.messages[index + 1];
-      if (
-        index < session.messages.length - 1 &&
-        (!nextMessage || !getMessageTextContent(nextMessage).trim())
-      ) {
-        return;
-      }
-      selectableIds.push(message.id);
-    });
-    return selectableIds;
-  }, [session.messages]);
-  const { selection, updateSelection } = useMessageSelector(initialSelection);
-  const selectedMessages = useMemo(() => {
-    const ret: ChatMessage[] = [];
-    if (exportConfig.includeContext) {
-      ret.push(...session.mask.context);
-    }
-    ret.push(...session.messages.filter((m) => selection.has(m.id)));
-    return ret;
-  }, [
-    exportConfig.includeContext,
-    session.messages,
-    session.mask.context,
-    selection,
-  ]);
+  const source = useChatStore(
+    (state) =>
+      [state.currentSession(), state.messageProjectionRevision] as const,
+    shallow,
+  );
+  const session = source[0];
+  const choices = useMemo(() => exportChoices(source[0]), [source]);
+  const { selection, updateSelection } = useMessageSelector(
+    choices.messages.map((m) => m.id),
+  );
+  const selectedMessages = useMemo(
+    () => selectExportMessages(choices, selection, exportConfig.includeContext),
+    [choices, selection, exportConfig.includeContext],
+  );
+  const presetCount =
+    exportConfig.includeContext && selectedMessages.length
+      ? choices.presets.length
+      : 0;
+  const canPreview = selectedMessages.length > 0;
   function preview() {
     if (exportConfig.format === "text") {
       return (
@@ -216,11 +193,28 @@ function MessageExporter() {
       <Steps
         steps={EXPORT_STEPS}
         index={currentStepIndex}
+        canPreview={canPreview}
         onStepChange={setCurrentStepIndex}
       />
+      <div className={styles["scope"]} role="status">
+        <strong>
+          {labels.scope(
+            selectedMessages.length - presetCount,
+            choices.messages.length,
+            presetCount,
+          )}
+        </strong>
+        {session.clearContextIndex !== undefined && (
+          <div>{labels.boundary}</div>
+        )}
+        <div>{labels.formatHelp[exportConfig.format]}</div>
+        {!canPreview && choices.messages.length > 0 && (
+          <div>{labels.selectFirst}</div>
+        )}
+      </div>
       <div
         className={styles["message-exporter-body"]}
-        style={currentStep.value !== "select" ? { display: "none" } : {}}
+        hidden={currentStep.value !== "select" && canPreview}
       >
         <List>
           <ListItem
@@ -228,6 +222,7 @@ function MessageExporter() {
             subTitle={Locale.Export.Format.SubTitle}
           >
             <Select
+              aria-label={Locale.Export.Format.Title}
               value={exportConfig.format}
               onChange={(e) =>
                 updateExportConfig(
@@ -238,157 +233,118 @@ function MessageExporter() {
             >
               {EXPORT_FORMATS.map((f) => (
                 <option key={f} value={f}>
-                  {f}
+                  {labels.format[f]}
                 </option>
               ))}
             </Select>
           </ListItem>
-          <ListItem
-            title={Locale.Export.IncludeContext.Title}
-            subTitle={Locale.Export.IncludeContext.SubTitle}
-          >
-            <input
-              type="checkbox"
-              aria-label={Locale.Export.IncludeContext.Title}
-              checked={exportConfig.includeContext}
-              onChange={(e) => {
-                updateExportConfig(
-                  (config) => (config.includeContext = e.currentTarget.checked),
-                );
-              }}
-            ></input>
-          </ListItem>
+          {choices.presets.length > 0 && (
+            <ListItem
+              title={Locale.Export.IncludeContext.Title}
+              subTitle={Locale.Export.IncludeContext.SubTitle}
+            >
+              <input
+                type="checkbox"
+                aria-label={Locale.Export.IncludeContext.Title}
+                checked={exportConfig.includeContext}
+                onChange={(e) => {
+                  updateExportConfig(
+                    (config) =>
+                      (config.includeContext = e.currentTarget.checked),
+                  );
+                }}
+              ></input>
+            </ListItem>
+          )}
         </List>
         <MessageSelector
+          messages={choices.messages}
+          mask={session.mask}
           selection={selection}
           updateSelection={updateSelection}
         />
       </div>
-      {currentStep.value === "preview" && (
+      {currentStep.value === "preview" && canPreview && (
         <div className={styles["message-exporter-body"]}>{preview()}</div>
       )}
     </>
   );
 }
 
-export type RenderExportHandle = {
-  getMessages: () => ChatMessage[] | undefined;
-};
-
-const RenderExport = forwardRef<
-  RenderExportHandle,
-  {
-    messages: ChatMessage[];
-  }
->(function RenderExport(props, ref) {
-  const domRef = useRef<HTMLDivElement>(null);
-  const { messages } = props;
-
-  useImperativeHandle(ref, () => ({
-    getMessages: () => {
-      if (!domRef.current) return;
-      const dom = domRef.current;
-      const messageElements = Array.from(
-        dom.getElementsByClassName(EXPORT_MESSAGE_CLASS_NAME),
-      );
-
-      if (messageElements.length !== messages.length) {
-        return;
-      }
-
-      return messageElements.map((v, i) => {
-        const [role, _] = v.id.split(":");
-        return {
-          id: i.toString(),
-          role: role as any,
-          content: role === "user" ? v.textContent ?? "" : v.innerHTML,
-          date: "",
-        };
-      });
-    },
-  }));
-
-  return (
-    <div ref={domRef}>
-      {messages.map((m, i) => (
-        <div
-          key={m.id || `${m.role}:${getMessageTextContent(m)}`}
-          id={`${m.role}:${i}`}
-          className={EXPORT_MESSAGE_CLASS_NAME}
-        >
-          <Markdown content={getMessageTextContent(m)} defaultShow />
-        </div>
-      ))}
-    </div>
-  );
-});
-
 function PreviewActions(props: {
   download: () => void;
   copy: () => void;
   showCopy?: boolean;
-  messages?: ChatMessage[];
+  messages: ChatMessage[];
 }) {
   const [loading, setLoading] = useState(false);
-  const renderExportRef = useRef<RenderExportHandle>(null);
-  const config = useAppConfig();
-  const onRenderMsgs = (msgs: ChatMessage[]) => {
-    const api: ClientApi = getClientApi(config.modelConfig.providerName);
+  const [review, setReview] = useState<ChatMessage[]>();
+  const messages = useMemo(() => shareText(props.messages), [props.messages]);
+  const provider = useAppConfig((state) => state.modelConfig.providerName);
 
-    api
-      .share(msgs)
-      .then((res) => {
-        if (!res) return;
-        showModal({
-          title: Locale.Export.Share,
-          children: [
-            <input
-              type="text"
-              aria-label={Locale.Export.Share}
-              value={res}
-              key="input"
-              style={{
-                width: "100%",
-                maxWidth: "unset",
-              }}
-              readOnly
-              onClick={(e) => e.currentTarget.select()}
-            ></input>,
-          ],
-          actions: [
-            <IconButton
-              icon={<CopyIcon />}
-              text={Locale.Chat.Actions.Copy}
-              key="copy"
-              onClick={() => copyToClipboard(res)}
-            />,
-          ],
-        });
-        setTimeout(() => {
-          window.open(res, "_blank");
-        }, 800);
-      })
-      .catch((e) => {
-        console.error("[Share]", e);
-        showToast(prettyObject(e));
-      })
-      .finally(() => setLoading(false));
-  };
-
-  const share = async () => {
-    if (props.messages?.length) {
-      setLoading(true);
-      requestAnimationFrame(() => {
-        const renderMsgs = renderExportRef.current?.getMessages();
-        if (renderMsgs) {
-          onRenderMsgs(renderMsgs);
-        } else {
-          setLoading(false);
-        }
+  async function share() {
+    if (!messages.length || loading || review !== messages) return;
+    setLoading(true);
+    try {
+      const url = await getClientApi(provider).share(messages);
+      if (!url) throw new Error("Missing share URL");
+      showModal({
+        title: Locale.Export.Share,
+        children: (
+          <input
+            type="text"
+            aria-label={Locale.Export.Share}
+            value={url}
+            style={{ width: "100%", maxWidth: "unset" }}
+            readOnly
+            onClick={(event) => event.currentTarget.select()}
+          />
+        ),
+        actions: [
+          <IconButton
+            key="copy"
+            icon={<CopyIcon />}
+            text={Locale.Chat.Actions.Copy}
+            onClick={() => copyToClipboard(url)}
+          />,
+        ],
       });
+    } catch {
+      showToast(labels.failed);
+    } finally {
+      setReview(undefined);
+      setLoading(false);
     }
-  };
+  }
 
+  if (review === messages) {
+    return (
+      <div className={styles["share-review"]}>
+        <p>{labels.confirmShare(messages.length)}</p>
+        <div className={styles["share-entries"]}>
+          {messages.map((message, index) => (
+            <pre key={index}>{String(message.content)}</pre>
+          ))}
+        </div>
+        <div className={styles["preview-actions"]}>
+          <IconButton
+            autoFocus
+            text={Locale.UI.Cancel}
+            disabled={loading}
+            bordered
+            onClick={() => setReview(undefined)}
+          />
+          <IconButton
+            type="primary"
+            text={Locale.Export.Share}
+            disabled={loading}
+            icon={loading ? <LoadingIcon /> : <ShareIcon />}
+            onClick={share}
+          />
+        </div>
+      </div>
+    );
+  }
   return (
     <>
       <div className={styles["preview-actions"]}>
@@ -399,40 +355,39 @@ function PreviewActions(props: {
             shadow
             icon={<CopyIcon />}
             onClick={props.copy}
-          ></IconButton>
+          />
         )}
         <IconButton
           text={Locale.Export.Download}
-          bordered
-          shadow
+          type="primary"
           icon={<DownloadIcon />}
           onClick={props.download}
-        ></IconButton>
+        />
         <IconButton
-          text={Locale.Export.Share}
+          text={labels.shareText}
           bordered
-          shadow
-          icon={loading ? <LoadingIcon /> : <ShareIcon />}
-          onClick={share}
-        ></IconButton>
+          disabled={!messages.length || loading}
+          icon={<ShareIcon />}
+          onClick={() => setReview(messages)}
+        />
       </div>
-      <div
-        style={{
-          position: "fixed",
-          right: "200vw",
-          pointerEvents: "none",
-        }}
-      >
-        <RenderExport ref={renderExportRef} messages={props.messages ?? []} />
-      </div>
+      {!messages.length && (
+        <div className={styles["scope"]}>{labels.imagesOnly}</div>
+      )}
     </>
   );
 }
 
-function ImagePreviewer(props: {
-  messages: ChatMessage[];
-  topic: string;
-}) {
+async function ensureImagesLoaded(dom: HTMLElement) {
+  await Promise.all(
+    Array.from(dom.querySelectorAll("img"), async (image) => {
+      image.loading = "eager";
+      await image.decode();
+    }),
+  );
+}
+
+function ImagePreviewer(props: { messages: ChatMessage[]; topic: string }) {
   const chatStore = useChatStore();
   const session = chatStore.currentSession();
   const mask = session.mask;
@@ -445,24 +400,17 @@ function ImagePreviewer(props: {
     showToast(Locale.Export.Image.Toast);
     const dom = previewRef.current;
     if (!dom) return;
-    toBlob(dom).then((blob) => {
-      if (!blob) return;
-      try {
-        navigator.clipboard
-          .write([
-            new ClipboardItem({
-              "image/png": blob,
-            }),
-          ])
-          .then(() => {
-            showToast(Locale.Copy.Success);
-            refreshPreview();
-          });
-      } catch (e) {
-        console.error("[Copy Image] ", e);
-        showToast(Locale.Copy.Failed);
-      }
-    });
+    void ensureImagesLoaded(dom)
+      .then(() =>
+        toBlob(dom).then(async (blob) => {
+          if (!blob) throw new Error("Cannot capture image");
+          await navigator.clipboard.write([
+            new ClipboardItem({ "image/png": blob }),
+          ]);
+          showToast(Locale.Copy.Success);
+        }),
+      )
+      .catch(() => showToast(Locale.Copy.Failed));
   };
 
   const isMobileScreen = useMobileScreen();
@@ -475,8 +423,9 @@ function ImagePreviewer(props: {
     const isApp = getClientConfig()?.isApp;
 
     try {
+      await ensureImagesLoaded(dom);
       const blob = await toPng(dom);
-      if (!blob) return;
+      if (!blob || blob === "data:,") throw new Error("Cannot capture image");
 
       if (isMobileScreen || (isApp && window.__TAURI__)) {
         if (isApp && window.__TAURI__) {
@@ -511,17 +460,9 @@ function ImagePreviewer(props: {
         link.download = `${props.topic}.png`;
         link.href = blob;
         link.click();
-        refreshPreview();
       }
     } catch (error) {
       showToast(Locale.Download.Failed);
-    }
-  };
-
-  const refreshPreview = () => {
-    const dom = previewRef.current;
-    if (dom) {
-      dom.innerHTML = dom.innerHTML; // Refresh the content of the preview by resetting its HTML for fix a bug glitching
     }
   };
 
@@ -567,10 +508,11 @@ function ImagePreviewer(props: {
           </div>
         </div>
         {props.messages.map((m, i) => {
+          const images = getMessageImages(m);
           return (
             <div
               className={clsx(styles["message"], styles["message-" + m.role])}
-              key={m.id || `${m.role}:${getMessageTextContent(m)}`}
+              key={`${i}:${m.id}`}
             >
               <div className={styles["avatar"]}>
                 {m.role === "user" ? (
@@ -588,33 +530,37 @@ function ImagePreviewer(props: {
                   content={getMessageTextContent(m)}
                   fontSize={config.fontSize}
                   fontFamily={config.fontFamily}
+                  enableArtifacts={false}
+                  enableCodeFold={false}
                   defaultShow
                 />
-                {getMessageImages(m).length == 1 && (
+                {images.length === 1 && (
                   <Image
                     unoptimized
-                    src={getMessageImages(m)[0]}
-                    alt="message"
+                    src={images[0]}
+                    loading="eager"
+                    alt={labels.image(1)}
                     width={512}
                     height={512}
                     className={styles["message-image"]}
                   />
                 )}
-                {getMessageImages(m).length > 1 && (
+                {images.length > 1 && (
                   <div
                     className={styles["message-images"]}
                     style={
                       {
-                        "--image-count": getMessageImages(m).length,
+                        "--image-count": images.length,
                       } as React.CSSProperties
                     }
                   >
-                    {getMessageImages(m).map((src, i) => (
+                    {images.map((src, i) => (
                       <Image
                         unoptimized
-                        key={src}
+                        key={i}
                         src={src}
-                        alt="message"
+                        loading="eager"
+                        alt={labels.image(1)}
                         width={512}
                         height={512}
                         className={styles["message-image-multi"]}
@@ -631,85 +577,32 @@ function ImagePreviewer(props: {
   );
 }
 
-function MarkdownPreviewer(props: {
-  messages: ChatMessage[];
-  topic: string;
-}) {
-  const mdText =
-    `# ${props.topic}\n\n` +
-    props.messages
-      .map((m) => {
-        return m.role === "user"
-          ? `## ${Locale.Export.MessageFromYou}:\n${getMessageTextContent(m)}`
-          : `## ${Locale.Export.MessageFromChatGPT}:\n${getMessageTextContent(
-              m,
-            ).trim()}`;
-      })
-      .join("\n\n");
-
-  const copy = () => {
-    copyToClipboard(mdText);
-  };
-  const download = () => {
-    downloadAs(mdText, `${props.topic}.md`);
-  };
+function MarkdownPreviewer(props: { messages: ChatMessage[]; topic: string }) {
+  const mdText = exportMarkdown(props.topic, props.messages);
   return (
     <>
       <PreviewActions
-        copy={copy}
-        download={download}
-        showCopy={true}
+        copy={() => copyToClipboard(mdText)}
+        download={() => downloadAs(mdText, `${props.topic}.md`)}
+        showCopy
         messages={props.messages}
       />
-      <div className="markdown-body">
-        <pre className={styles["export-content"]}>{mdText}</pre>
-      </div>
+      <pre className={styles["export-content"]}>{mdText}</pre>
     </>
   );
 }
 
-function JsonPreviewer(props: {
-  messages: ChatMessage[];
-  topic: string;
-}) {
-  const msgs = {
-    messages: [
-      {
-        role: "system",
-        content: `${Locale.FineTuned.Sysmessage} ${props.topic}`,
-      },
-      ...props.messages.map((m) => ({
-        role: m.role,
-        content: m.content,
-      })),
-    ],
-  };
-  const mdText = "```json\n" + JSON.stringify(msgs, null, 2) + "\n```";
-  const minifiedJson = JSON.stringify(msgs);
-
-  const copy = () => {
-    copyToClipboard(minifiedJson);
-  };
-  const download = () => {
-    downloadAs(JSON.stringify(msgs), `${props.topic}.json`);
-  };
-
+function JsonPreviewer(props: { messages: ChatMessage[]; topic: string }) {
+  const json = exportJson(props.messages);
   return (
     <>
       <PreviewActions
-        copy={copy}
-        download={download}
-        showCopy={false}
+        copy={() => copyToClipboard(json)}
+        download={() => downloadAs(json, `${props.topic}.json`)}
+        showCopy
         messages={props.messages}
       />
-      <button
-        type="button"
-        className="markdown-body"
-        onClick={copy}
-        style={{ background: "none", border: 0, padding: 0, textAlign: "left" }}
-      >
-        <Markdown content={mdText} />
-      </button>
+      <pre className={styles["export-content"]}>{json}</pre>
     </>
   );
 }

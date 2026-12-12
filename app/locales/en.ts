@@ -6,6 +6,12 @@ import type { LocaleType } from "./index";
 
 const isApp = !!getClientConfig()?.isApp;
 const en: LocaleType = {
+  Startup: {
+    ConfigFailed: "Couldn’t load service settings",
+    ConfigHint:
+      "Check your connection and try again. Saved chats are still on this device.",
+    Retry: "Try again",
+  },
   WIP: "Coming Soon...",
   Error: {
     Unauthorized: isApp
@@ -60,15 +66,15 @@ const en: LocaleType = {
     },
     Actions: {
       ChatList: "Go To Chat List",
-      CompressedHistory: "Compressed History Memory Prompt",
-      Export: "Export All Messages as Markdown",
+      CompressedHistory: "View conversation summary",
+      Export: "Export conversation",
       Copy: "Copy",
       Stop: "Stop",
       Retry: "Retry",
       RetryToolTraceBlocked:
         "A tool may already have run. Send a new message to continue without repeating the action.",
       Pin: "Pin",
-      PinToastContent: "Pinned 1 messages to contextual prompts",
+      PinToastContent: "Added this message to the conversation instructions.",
       PinToastAction: "View",
       Delete: "Delete",
       Edit: "Edit",
@@ -80,7 +86,7 @@ const en: LocaleType = {
     },
     Commands: {
       new: "Start a new chat",
-      newm: "Start a new chat with mask",
+      newm: "Start with a role preset",
       next: "Next Chat",
       prev: "Previous Chat",
       clear: "Clear Context",
@@ -97,14 +103,14 @@ const en: LocaleType = {
         dark: "Dark Theme",
       },
       Prompt: "Prompts",
-      Masks: "Masks",
+      Masks: "Role presets",
       Clear: "Clear Context",
       Settings: "Settings",
       UploadImage: "Upload Images",
     },
     Rename: "Rename Chat",
     Typing: "Typing…",
-    EmptyTitle: "Hello! What would you like to discuss?",
+    EmptyTitle: "What would you like to do today?",
     HomeMode: {
       Label: "New chat mode",
       Chat: "Chat",
@@ -124,7 +130,7 @@ const en: LocaleType = {
     StopSpeak: "Stop Speak",
     Config: {
       Reset: "Reset to Default",
-      SaveAs: "Save as Mask",
+      SaveAs: "Save as role preset",
     },
     IsContext: "Contextual Prompt",
     ShortcutKey: {
@@ -167,7 +173,7 @@ const en: LocaleType = {
       AttachmentFull: "Attachments full: up to 3 images and 5 files",
       SessionTools: "Conversation tools",
       Session: "Conversation",
-      ModelsAndSettings: "Models and settings",
+      ModelsAndSettings: "Manage this conversation",
       Close: "Close conversation tools",
       Open: "Open conversation tools",
       MenuLabel: "Conversation tools menu",
@@ -380,7 +386,7 @@ const en: LocaleType = {
       ImageOptions: "Image options",
       AvailableModels: "Available models",
       Empty: "No models available",
-      ChatModelUnavailable: "No GPT-5.x chat model is available",
+      ChatModelUnavailable: "No chat model is available",
       ImageModelUnavailable: "No image model is available",
       ImageAttachmentsBlocked:
         "Remove image attachments before switching to a model without image support",
@@ -417,7 +423,7 @@ const en: LocaleType = {
     },
   },
   Export: {
-    Title: "Export Messages",
+    Title: "Export conversation",
     Copy: "Copy All",
     Download: "Download",
     MessageFromYou: "Message From You",
@@ -425,11 +431,12 @@ const en: LocaleType = {
     Share: "Share to ShareGPT",
     Format: {
       Title: "Export Format",
-      SubTitle: "Markdown or PNG Image",
+      SubTitle: "Markdown text, PNG image or JSON data",
     },
     IncludeContext: {
-      Title: "Including Context",
-      SubTitle: "Export context prompts in mask or not",
+      Title: "Include preset prompts",
+      SubTitle:
+        "Preset prompts may contain private information. Select to include them in the export.",
     },
     Steps: {
       Select: "Select",
@@ -449,7 +456,7 @@ const en: LocaleType = {
   Select: {
     Search: "Search",
     All: "Select All",
-    Latest: "Select Latest",
+    Latest: "Last 4 messages",
     Clear: "Clear",
   },
   Memory: {
@@ -475,8 +482,23 @@ const en: LocaleType = {
   },
   Settings: {
     Title: "Settings",
-    SubTitle: "All Settings",
-    ShowPassword: "ShowPassword",
+    SubTitle: "Browse categories or search for a setting",
+    Find: "Search settings",
+    FindEmpty: "No matching settings. Try another keyword.",
+    Navigate: "Settings categories",
+    DefaultModel: "Default model",
+    DefaultModelHint:
+      "Used in new chats and chats that follow global settings.",
+    ImagePromptOptimization: "Improve image prompts",
+    ImagePromptHint:
+      "Organize visual details before generation while preserving your text and constraints.",
+    WebSearch: "Web search",
+    WebSearchHint:
+      "Supported models only. Requests to stay offline or use only attachments take precedence.",
+    WebSearchModes: { auto: "Automatic", off: "Off", on: "On" },
+    Tools: "Extensions",
+    ToolsHint: "Manage connections and permissions for external tools.",
+    ShowPassword: "Show password",
     Sections: {
       General: {
         Title: "General preferences",
@@ -485,34 +507,37 @@ const en: LocaleType = {
       Chat: {
         Title: "Chat experience",
         Description:
-          "Manage titles, preview bubbles, Artifacts, code reading, and conversation tools.",
+          "Manage chat, search, image generation, previews and shortcuts.",
       },
       Data: {
         Title: "Data",
-        Description: "Cloud sync, local import/export, masks, and prompts.",
+        Description: "Sync and back up data, role presets and prompts.",
       },
       Model: {
         Title: "Model",
-        Description:
-          "Access code, providers, model parameters, and compression.",
+        Description: "Service connections, default model and chat memory.",
       },
       Advanced: {
         Title: "Advanced preferences",
-        Description: "Reset and clear actions.",
+        Description:
+          "Manage extensions, reset preferences or clear local data.",
       },
     },
     Danger: {
       Reset: {
-        Title: "Reset All Settings",
-        SubTitle: "Reset all setting items to default",
+        Title: "Reset preferences",
+        SubTitle:
+          "Restore default preferences and model settings. Keep chats and service credentials.",
         Action: "Reset",
-        Confirm: "Confirm to reset all settings to default?",
+        Confirm: "Reset preferences and model settings? Chats will be kept.",
       },
       Clear: {
-        Title: "Clear All Data",
-        SubTitle: "Clear all messages and settings",
+        Title: "Clear local data",
+        SubTitle:
+          "Remove chats, presets and settings on this device. Cloud backups are unaffected.",
         Action: "Clear",
-        Confirm: "Confirm to clear all messages and settings?",
+        Confirm:
+          "Clear all local chats, presets and settings? This cannot be undone.",
       },
     },
     Lang: {
@@ -577,18 +602,33 @@ const en: LocaleType = {
     Theme: "Theme",
     TightBorder: "Tight Border",
     SendPreviewBubble: {
-      Title: "Send Preview Bubble",
-      SubTitle: "Preview markdown in bubble",
+      Title: "Preview before sending",
+      SubTitle: "Show a Markdown preview while typing.",
     },
     AutoGenerateTitle: {
       Title: "Auto Generate Title",
       SubTitle: "Generate a suitable title based on the conversation content",
     },
     Sync: {
+      ClearAfterExport:
+        "Make sure the backup was saved. Clear all data on this device? This can’t be undone.",
+      ImportSuccess: "Backup merged on this device",
+      Busy: "Syncing…",
+      ExportFailed: "Backup export failed. Your data is unchanged.",
+      ExportMissing:
+        "Some originals are missing from the backup. These images may not be editable.",
+      ImportMissing:
+        "Backup merged. Some originals are missing. Reattach those images.",
+      LocalHint:
+        "Local backups include available cached originals and merge on import. Cloud sync does not upload cached originals. Use a local backup to move devices.",
+      Exporting: "Preparing backup…",
+      Importing: "Importing backup…",
+      Checked: "Connection verified",
+      CheckFailed: "Connection failed. Check the URL and credentials.",
       CloudState: "Last Update",
-      NotSyncYet: "Not sync yet",
-      Success: "Sync Success",
-      Fail: "Sync Fail",
+      NotSyncYet: "No sync completed yet",
+      Success: "Sync complete",
+      Fail: "Sync failed. Check the connection and service settings.",
 
       Config: {
         Modal: {
@@ -624,18 +664,18 @@ const en: LocaleType = {
 
       LocalState: "Local Data",
       Overview: (overview: any) => {
-        return `${overview.chat} chats, ${overview.message} messages, ${overview.prompt} prompts, ${overview.mask} masks`;
+        return `${overview.chat} chats, ${overview.message} messages, ${overview.prompt} prompts, ${overview.mask} role presets`;
       },
-      ImportFailed: "Failed to import from file",
+      ImportFailed: "Import failed. Choose a valid backup file.",
     },
     Mask: {
       Splash: {
-        Title: "Mask Splash Screen",
-        SubTitle: "Show a mask splash screen before starting new chat",
+        Title: "Choose a role for new chats",
+        SubTitle: "Start with a role preset or skip to an empty chat.",
       },
       Builtin: {
-        Title: "Hide Builtin Masks",
-        SubTitle: "Hide builtin masks in mask list",
+        Title: "Hide built-in role presets",
+        SubTitle: "Show only roles you created or imported.",
       },
     },
     Prompt: {
@@ -643,6 +683,37 @@ const en: LocaleType = {
         Title: "Disable auto-completion",
         SubTitle: "Input / to trigger auto-completion",
       },
+      Name: "Prompt name",
+      Body: "Prompt text",
+      Draft: "Drafts stay on this device until saved to your library.",
+      Discard: "Discard draft",
+      Continue: "Resume draft",
+      Save: "Save",
+      Hint: "Use {{topic}} to mark a field to fill in before insertion.",
+      Preview: "Preview prompt",
+      Insert: "Insert into chat",
+      Favorite: "Favorite",
+      Unfavorite: "Remove favorite",
+      Removed: "Prompt deleted",
+      Undo: "Undo",
+      Recommended: "Try a template",
+      Scenarios: () => [
+        {
+          title: "Write",
+          content:
+            "Rewrite this as a {{format}} for {{audience}}, preserving meaning and numbers.\n{{text}}",
+        },
+        {
+          title: "Analyze",
+          content:
+            "Use this material to analyze {{question}}. Separate evidence from interpretation and list gaps and next steps.\n{{material}}",
+        },
+        {
+          title: "Image",
+          content:
+            "Create a {{ratio}} image for {{purpose}} featuring {{subject}} in a {{style}} style. Do not add extra text.",
+        },
+      ],
       List: "Prompt List",
       ListCount: (builtin: number, custom: number) =>
         `${builtin} built-in, ${custom} user-defined`,
@@ -722,11 +793,12 @@ const en: LocaleType = {
       },
       CustomEndpoint: {
         Title: "Custom Endpoint",
-        SubTitle: "Use custom Azure or OpenAI service",
+        SubTitle: "Use your own service URL and credentials.",
       },
       Provider: {
-        Title: "Model Provider",
-        SubTitle: "Select Azure or OpenAI",
+        Title: "Edit service connection",
+        SubTitle:
+          "Choose a connection to configure. To use that service, select one of its models.",
       },
       OpenAI: {
         ApiKey: {
@@ -1215,25 +1287,26 @@ const en: LocaleType = {
     EnableModelSearchSubTitle:
       "Enable to search and filter when selecting models",
     EnableThemeChange: {
-      Title: "Enable Theme Switch",
+      Title: "Show theme switcher",
       SubTitle: "Show theme switch button in chat",
     },
     EnablePromptHints: {
-      Title: "Enable Prompt Hints Feature",
+      Title: "Show prompts when I type /",
       SubTitle:
-        "When enabled, you can trigger prompts with /, when disabled, the prompt feature will be completely turned off",
+        "Type / in an empty input to select a prompt. The library remains available in Tools.",
     },
     EnableClearContext: {
-      Title: "Enable Clear Context",
-      SubTitle: "Show clear context button in chat",
+      Title: "Show clear context action",
+      SubTitle: "Start fresh without deleting earlier messages.",
     },
     EnablePlugins: {
       Title: "Enable Plugins",
       SubTitle: "Show plugins button in chat",
     },
     EnableShortcuts: {
-      Title: "Enable Shortcuts",
-      SubTitle: "Show shortcuts button in chat",
+      Title: "Show keyboard shortcut guide",
+      SubTitle:
+        "Display the guide in chat tools. Keyboard shortcuts still work.",
     },
   },
   ImageActions: {
@@ -1293,6 +1366,12 @@ const en: LocaleType = {
       headers ? `Full-screen table: ${headers}` : "Full-screen Markdown table",
     ScrollableFormula: "Display formula, horizontally scrollable",
     HtmlPreview: "HTML preview",
+    PreviewHint:
+      "Run only code you trust. This isolated preview blocks external resources.",
+    PreviewLoading: "Loading preview…",
+    PreviewFailed:
+      "Preview failed to load. Check the code and any external dependencies.",
+    PreviewError: "The code encountered an error. Some content may be missing.",
     RunHtmlPreview: "Run HTML preview",
     Audio: "Audio",
     Video: "Video",
@@ -1371,6 +1450,14 @@ const en: LocaleType = {
       Title: "MCP Market",
       SubTitle: (count: number) => `${count} servers configured`,
       Loading: "Loading preset server list...",
+      Denied: "Only administrators can manage MCP servers.",
+      Disabled: "MCP is disabled for this service.",
+      Disconnected: "Status update failed. Showing the last known status.",
+      Required: "Complete all required fields and check each path.",
+      Permissions: "Verify the service and grant only the access it needs.",
+      Restarting: "Restarting servers…",
+      RestartConfirm:
+        "Restarting may interrupt active tools. Restart all servers?",
       NoServers: "No servers available",
       SearchPlaceholder: "Search MCP Server",
       ActionGroup: (name: string) => `${name} actions`,
@@ -1411,9 +1498,11 @@ const en: LocaleType = {
       },
       Errors: {
         LoadFailed: "Failed to load preset servers",
-        InitFailed: "Failed to load initial state",
+        InitFailed:
+          "Couldn’t load MCP settings. Check the connection and retry.",
         SaveFailed: "Failed to save configuration",
-        StartFailed: "Failed to start server, please check logs",
+        StartFailed:
+          "Check the configuration and permissions, then restart the server.",
         StopFailed: "Failed to stop server",
         ToolsLoadFailed: "Failed to load tools",
         ConfigUpdateSuccess: "Server configuration updated successfully",
@@ -1430,7 +1519,7 @@ const en: LocaleType = {
     Name: "Search",
     Page: {
       Title: "Search Chat History",
-      Search: "Enter search query to search chat history",
+      Search: "Search titles, messages, filenames or image descriptions",
       Recent: "Recent chats",
       NoResult: "No results found",
       NoData: "No data",
@@ -1444,6 +1533,15 @@ const en: LocaleType = {
   },
   Plugin: {
     Name: "Plugins",
+    Reenter:
+      "Definition changed. Verify the URL and re-enter your credentials.",
+    Trust:
+      "Import definitions only from trusted services. Verify the destination and tools before entering credentials.",
+    Loading: "Loading…",
+    LoadFailed:
+      "Couldn’t load the definition. Check the URL and permissions, then try again.",
+    Saved: "Plugin definition updated",
+    Hint: "Leave the editor to validate and save changes.",
     EnableWeb: "Enable Web Access",
     Page: {
       Title: "Plugins",
@@ -1476,24 +1574,35 @@ const en: LocaleType = {
     },
     EditModal: {
       Title: (readonly: boolean) =>
-        `Edit Plugin ${readonly ? "(readonly)" : ""}`,
+        `Plugin settings${readonly ? " (read-only definition)" : ""}`,
       Download: "Download",
       Auth: "Authentication Type",
       Content: "OpenAPI Schema",
       Load: "Load From URL",
       Method: "Method",
       NoTools: "No methods available",
-      Error: "OpenAPI Schema Error",
+      Error:
+        "Invalid plugin definition. Check the OpenAPI format and try again.",
     },
   },
   Mask: {
-    Name: "Mask",
+    Name: "Role presets",
     Page: {
-      Title: "Prompt Template",
-      SubTitle: (count: number) => `${count} prompt templates`,
-      Search: "Search Templates",
+      Title: "Role presets",
+      SubTitle: (count: number) => `${count} role presets`,
+      Search: "Search role names",
       Create: "Create",
-      NoResult: "No templates found",
+      Imported: (count: number) => `Imported ${count} role presets`,
+      Guide:
+        "Start a chat with a role to apply its instructions. Duplicate a built-in role to customize it.",
+      Category: "Role source",
+      All: "All",
+      Mine: "Mine",
+      Builtin: "Built-in",
+      ExportMine: "Export all custom role presets",
+      ImportError:
+        "Couldn’t import presets. Choose a valid role preset JSON file.",
+      NoResult: "No matching role presets",
     },
     Item: {
       Info: (count: number) => `${count} prompts`,
@@ -1505,7 +1614,7 @@ const en: LocaleType = {
     },
     EditModal: {
       Title: (readonly: boolean) =>
-        `Edit Prompt Template ${readonly ? "(readonly)" : ""}`,
+        `Role preset ${readonly ? "(readonly)" : ""}`,
       Download: "Download",
       Clone: "Clone",
     },
@@ -1522,8 +1631,8 @@ const en: LocaleType = {
         SubTitle: "Do not show in-context prompts in chat",
       },
       Artifacts: {
-        Title: "Enable Artifacts",
-        SubTitle: "Can render HTML page when enable artifacts.",
+        Title: "Show HTML preview controls",
+        SubTitle: "Run a preview in isolation. External resources are blocked.",
       },
       CodeFold: {
         Title: "Enable CodeFold",
@@ -1531,8 +1640,8 @@ const en: LocaleType = {
           "Automatically collapse/expand overly long code blocks when CodeFold is enabled",
       },
       Share: {
-        Title: "Share This Mask",
-        SubTitle: "Generate a link to this mask",
+        Title: "Share role preset",
+        SubTitle: "Create a link to this preset",
         Action: "Copy Link",
       },
     },
@@ -1540,8 +1649,8 @@ const en: LocaleType = {
   NewChat: {
     Return: "Return",
     Skip: "Just Start",
-    Title: "Pick a Mask",
-    SubTitle: "Chat with the Soul behind the Mask",
+    Title: "Choose a role preset",
+    SubTitle: "Start with a preset or skip to an empty chat.",
     More: "Find More",
     CodeBlockExpand: "Show full code block",
     Mermaid: {
@@ -1579,7 +1688,7 @@ const en: LocaleType = {
   },
   Exporter: {
     Description: {
-      Title: "Only messages after clearing the context will be displayed",
+      Title: "Only messages since the last context reset are available.",
     },
     Model: "Model",
     Messages: "Messages",

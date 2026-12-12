@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useReducer } from "react";
+import { useEffect, useMemo, useReducer, useState, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { Path } from "../../constant";
 import Locale, { getLang } from "../../locales";
@@ -7,7 +7,7 @@ import {
   getClientsStatus,
   getClientTools,
   getMcpConfigFromFile,
-  isMcpEnabled,
+  getMcpManagementAccess,
   pauseMcpServer,
   restartAllClients,
   resumeMcpServer,
@@ -20,11 +20,13 @@ import type {
 } from "../../mcp/types";
 import { useAccessStore } from "../../store/access";
 import { useChatStore } from "../../store/chat";
-import { showToast } from "../ui-lib-actions";
+import { monitorMcpStatus } from "./status-monitor";
+import { showConfirm, showToast } from "../ui-lib-actions";
 import {
   buildConfiguredServerConfig,
   buildServerConfigFromPreset,
   buildUserConfigFromServer,
+  validMcpPath,
 } from "./helpers";
 import { getPresetServersForLang } from "./presets";
 
@@ -34,7 +36,7 @@ interface MarketState {
   editingServerId?: string;
   isLoading: boolean;
   loadingStates: Record<string, string>;
-  mcpEnabled: boolean;
+  error?: string;
   searchText: string;
   tools: ListToolsResponse | null;
   toolsError: string | null;
@@ -46,7 +48,7 @@ interface MarketState {
 type MarketAction =
   | { type: "close-config" }
   | { type: "close-tools" }
-  | { type: "init-failed" }
+  | { type: "init-failed"; error: string }
   | { type: "init-start" }
   | {
       type: "init-success";
@@ -78,7 +80,7 @@ const initialMarketState: MarketState = {
   clientStatuses: {},
   isLoading: false,
   loadingStates: {},
-  mcpEnabled: false,
+
   searchText: "",
   tools: null,
   toolsError: null,
@@ -109,7 +111,7 @@ function updateLoadingStates(
 function marketReducer(state: MarketState, action: MarketAction): MarketState {
   switch (action.type) {
     case "close-config":
-      return { ...state, editingServerId: undefined };
+      return { ...state, editingServerId: undefined, userConfig: {} };
     case "close-tools":
       return {
         ...state,
@@ -117,16 +119,15 @@ function marketReducer(state: MarketState, action: MarketAction): MarketState {
         viewingServerId: undefined,
       };
     case "init-failed":
-      return { ...state, isLoading: false, mcpEnabled: true };
+      return { ...initialMarketState, error: action.error };
     case "init-start":
-      return { ...state, isLoading: true, mcpEnabled: true };
+      return { ...initialMarketState, isLoading: true };
     case "init-success":
       return {
         ...state,
         clientStatuses: action.clientStatuses,
         config: action.config,
         isLoading: false,
-        mcpEnabled: true,
       };
     case "open-config":
       return {
@@ -147,6 +148,7 @@ function marketReducer(state: MarketState, action: MarketAction): MarketState {
     case "set-loading-state":
       return {
         ...state,
+        isLoading: !!action.message,
         loadingStates: updateLoadingStates(
           state.loadingStates,
           action.id,
@@ -186,63 +188,54 @@ export function useMcpMarketController() {
     (server) => server.id === state.editingServerId,
   );
 
+  const [attempt, setAttempt] = useState(0);
+  const [stale, setStale] = useState(false);
+  const monitor = useRef<ReturnType<typeof monitorMcpStatus>>();
+  const toolsRevision = useRef(0);
+  const copy = Locale.Mcp.Market;
   useEffect(() => {
     let cancelled = false;
-
     async function loadInitialState() {
-      await ensureMcpAccessSession();
-
-      const enabled = await isMcpEnabled();
-
-      if (!enabled) {
-        navigate(Path.Home);
-        return;
-      }
-
       dispatch({ type: "init-start" });
-
+      setStale(false);
       try {
+        await ensureMcpAccessSession();
+        if (cancelled) return;
+        const access = await getMcpManagementAccess();
+        if (cancelled) return;
+        if (access !== "allowed") {
+          dispatch({
+            type: "init-failed",
+            error: access === "disabled" ? copy.Disabled : copy.Denied,
+          });
+          return;
+        }
         const [config, clientStatuses] = await Promise.all([
           getMcpConfigFromFile(),
           getClientsStatus(),
         ]);
-
-        if (!cancelled) {
-          dispatch({ type: "init-success", config, clientStatuses });
-        }
-      } catch (error) {
-        console.error("Failed to load initial state:", error);
-        showToast(Locale.Mcp.Market.Errors.InitFailed);
-
-        if (!cancelled) {
-          dispatch({ type: "init-failed" });
-        }
+        if (cancelled) return;
+        dispatch({ type: "init-success", config, clientStatuses });
+        monitor.current = monitorMcpStatus(getClientsStatus, (statuses) => {
+          setStale(!statuses);
+          if (statuses)
+            dispatch({ type: "set-statuses", clientStatuses: statuses });
+        });
+      } catch {
+        if (!cancelled)
+          dispatch({ type: "init-failed", error: copy.Errors.InitFailed });
       }
     }
-
-    loadInitialState();
-
+    void loadInitialState();
     return () => {
       cancelled = true;
+      monitor.current?.stop();
     };
-  }, [navigate]);
-
-  useEffect(() => {
-    if (!state.mcpEnabled || !state.config) return;
-
-    const updateStatuses = async () => {
-      const clientStatuses = await getClientsStatus();
-      dispatch({ type: "set-statuses", clientStatuses });
-    };
-
-    updateStatuses();
-    const timer = setInterval(updateStatuses, 1000);
-
-    return () => clearInterval(timer);
-  }, [state.mcpEnabled, state.config]);
+  }, [attempt, copy]);
 
   const updateLoadingState = (id: string, message: string | null) => {
     dispatch({ type: "set-loading-state", id, message });
+    if (!message) monitor.current?.refresh();
   };
 
   const openConfigModal = (serverId: string) => {
@@ -261,10 +254,28 @@ export function useMcpMarketController() {
     );
     if (!preset || !preset.configSchema || !editingServerId) return;
 
-    dispatch({ type: "close-config" });
-
+    const invalid = Object.entries(preset.configSchema.properties).some(
+      ([key, prop]) => {
+        const value = state.userConfig[key];
+        const param = preset.argsMapping?.[key]?.param;
+        if (param === "--directory" || param === "--db-path")
+          return !validMcpPath(value);
+        if (prop.type === "array") {
+          const items = Array.isArray(value) ? value : [];
+          return (
+            items.length < (prop.minItems ?? (prop.required ? 1 : 0)) ||
+            items.some((item) => !validMcpPath(item))
+          );
+        }
+        return prop.type === "string" && prop.required && !value?.trim();
+      },
+    );
+    if (invalid) {
+      showToast(copy.Required);
+      return;
+    }
     try {
-      updateLoadingState(editingServerId, "Updating configuration...");
+      updateLoadingState(editingServerId, copy.Operations.Updating);
       const serverConfig = buildConfiguredServerConfig(
         preset,
         state.userConfig,
@@ -272,28 +283,28 @@ export function useMcpMarketController() {
       const config = await addMcpServer(editingServerId, serverConfig);
       dispatch({ type: "set-config", config });
       useChatStore.getState().resetMcpCache();
+      dispatch({ type: "close-config" });
       showToast(Locale.Mcp.Market.Errors.ConfigUpdateSuccess);
-    } catch (error) {
-      showToast(
-        error instanceof Error ? error.message : "Failed to save configuration",
-      );
+    } catch {
+      showToast(copy.Errors.SaveFailed);
     } finally {
       updateLoadingState(editingServerId, null);
     }
   };
 
   const loadTools = async (id: string) => {
+    const current = ++toolsRevision.current;
     try {
       dispatch({ type: "open-tools", viewingServerId: id });
       const tools = await getClientTools(id);
+      if (current !== toolsRevision.current) return;
       if (tools) {
         dispatch({ type: "set-tools", tools });
       } else {
         throw new Error("Failed to load tools");
       }
-    } catch (error) {
-      showToast(Locale.Mcp.Market.Errors.ToolsLoadFailed);
-      console.error(error);
+    } catch {
+      if (current !== toolsRevision.current) return;
       dispatch({
         type: "set-tools-error",
         toolsError: Locale.Mcp.Market.Errors.ToolsLoadFailed,
@@ -308,14 +319,13 @@ export function useMcpMarketController() {
     }
 
     try {
-      updateLoadingState(preset.id, "Creating MCP client...");
+      updateLoadingState(preset.id, copy.Operations.Creating);
       const serverConfig = buildServerConfigFromPreset(preset);
       const config = await addMcpServer(preset.id, serverConfig);
       dispatch({ type: "set-config", config });
       useChatStore.getState().resetMcpCache();
-
-      const clientStatuses = await getClientsStatus();
-      dispatch({ type: "set-statuses", clientStatuses });
+    } catch {
+      showToast(copy.Errors.SaveFailed);
     } finally {
       updateLoadingState(preset.id, null);
     }
@@ -323,14 +333,13 @@ export function useMcpMarketController() {
 
   const pauseServer = async (id: string) => {
     try {
-      updateLoadingState(id, "Stopping server...");
+      updateLoadingState(id, copy.Operations.Stopping);
       const config = await pauseMcpServer(id);
       dispatch({ type: "set-config", config });
       useChatStore.getState().resetMcpCache();
       showToast(Locale.Mcp.Market.Errors.StopSuccess);
-    } catch (error) {
+    } catch {
       showToast(Locale.Mcp.Market.Errors.StopFailed);
-      console.error(error);
     } finally {
       updateLoadingState(id, null);
     }
@@ -338,43 +347,34 @@ export function useMcpMarketController() {
 
   const restartServer = async (id: string) => {
     try {
-      updateLoadingState(id, "Starting server...");
+      updateLoadingState(id, copy.Operations.Starting);
       await resumeMcpServer(id);
       useChatStore.getState().resetMcpCache();
-    } catch (error) {
-      showToast(
-        error instanceof Error
-          ? error.message
-          : "Failed to start server, please check logs",
-      );
-      console.error(error);
+    } catch {
+      showToast(copy.Errors.StartFailed);
     } finally {
       updateLoadingState(id, null);
     }
   };
 
   const restartAllServers = async () => {
+    if (!(await showConfirm(copy.RestartConfirm))) return;
     try {
-      updateLoadingState("all", "Restarting all servers...");
+      updateLoadingState("all", copy.Restarting);
       const config = await restartAllClients();
       dispatch({ type: "set-config", config });
       useChatStore.getState().resetMcpCache();
       showToast(Locale.Mcp.Market.Errors.RestartSuccess);
-    } catch (error) {
+    } catch {
       showToast(Locale.Mcp.Market.Errors.RestartFailed);
-      console.error(error);
     } finally {
       updateLoadingState("all", null);
     }
   };
 
-  const navigateBack = async () => {
-    if (state.config) {
-      useChatStore.getState().resetMcpCache();
-      await useChatStore.getState().initMcp();
-    }
-
-    navigate(-1);
+  const navigateBack = () => {
+    if (window.history.state?.idx) navigate(-1);
+    else navigate(Path.Settings, { replace: true });
   };
 
   return {
@@ -383,7 +383,15 @@ export function useMcpMarketController() {
     state,
     addServer,
     closeConfig: () => dispatch({ type: "close-config" }),
-    closeTools: () => dispatch({ type: "close-tools" }),
+    closeTools: () => {
+      toolsRevision.current++;
+      dispatch({ type: "close-tools" });
+    },
+    stale,
+    retry: () =>
+      state.config
+        ? monitor.current?.refresh()
+        : setAttempt((value) => value + 1),
     loadTools,
     navigateBack,
     openConfigModal,

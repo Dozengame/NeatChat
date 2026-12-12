@@ -188,7 +188,7 @@ describe("English UI localization contract", () => {
     expect(en).not.toContain("chats，");
     expect(en).not.toContain("disable？");
     expect(cn).toMatch(
-      /HomeMode:\s*\{[\s\S]*Chat: "聊天"[\s\S]*Image: "生图"/,
+      /HomeMode:\s*\{[\s\S]*Chat: "聊天"[\s\S]*Image: "图片"/,
     );
     expect(en).toMatch(
       /HomeMode:\s*\{[\s\S]*Chat: "Chat"[\s\S]*Image: "Image"/,
