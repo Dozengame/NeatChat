@@ -1036,7 +1036,7 @@ function useSettingsView() {
         </div>
 
         <SettingsNavigator />
-        <div className={styles["settings"]}>
+        <div className={styles["settings"]} data-settings-scroll>
           <div className={styles["settings-stack"]}>
             <SettingsSection
               id="settings-section-general"

@@ -304,29 +304,30 @@ async function createInitializedClientWithRetry(
 
 type McpAuthScope = "use" | "manage";
 
-async function auth(scope: McpAuthScope = "use") {
+function mcpAccess(scope: McpAuthScope) {
   const serverConfig = getServerSideConfig();
-  if (!serverConfig.enableMcp) {
-    throw new Error("MCP is disabled");
-  }
+  if (!serverConfig.enableMcp) return "disabled";
 
   if (!serverConfig.needCode) {
-    if (scope === "manage" && process.env.NODE_ENV === "production") {
-      throw new Error("Administrator access is required to manage MCP");
-    }
-    return { authorized: true };
+    return scope === "manage" && process.env.NODE_ENV === "production"
+      ? "admin-required"
+      : "allowed";
   }
 
   const sessionCookie = cookies().get(ACCESS_SESSION_COOKIE_NAME)?.value;
-  const accessProfile = resolveAccessSessionCookieValue(sessionCookie);
-  if (!accessProfile) {
-    throw new Error("Unauthorized MCP action");
-  }
-  if (scope === "manage" && accessProfile.tier !== "admin") {
-    throw new Error("Administrator access is required to manage MCP");
-  }
+  const profile = resolveAccessSessionCookieValue(sessionCookie);
+  if (!profile) return "denied";
+  return scope === "manage" && profile.tier !== "admin"
+    ? "admin-required"
+    : "allowed";
+}
 
-  return { authorized: true, accessProfile };
+async function auth(scope: McpAuthScope = "use") {
+  const access = mcpAccess(scope);
+  if (access === "disabled") throw new Error("MCP is disabled");
+  if (access === "denied") throw new Error("Unauthorized MCP action");
+  if (access === "admin-required")
+    throw new Error("Administrator access is required to manage MCP");
 }
 
 async function readMcpConfigFromFile(): Promise<McpConfigData> {
@@ -886,22 +887,12 @@ async function updateMcpConfig(config: McpConfigData): Promise<void> {
 
 // Expose only the navigation state. Each management action still enforces auth.
 export async function getMcpManagementAccess() {
-  if (!getServerSideConfig().enableMcp) return "disabled" as const;
-  try {
-    await auth("manage");
-    return "allowed" as const;
-  } catch {
-    return "denied" as const;
-  }
+  const access = mcpAccess("manage");
+  return access === "admin-required" ? "denied" : access;
 }
 
 export async function isMcpEnabled() {
-  await auth();
-  try {
-    const serverConfig = getServerSideConfig();
-    return serverConfig.enableMcp;
-  } catch (error) {
-    logger.error(`Failed to check MCP status: ${error}`);
-    return false;
-  }
+  // Unavailable is a normal result for a probe. Only the actual tool and
+  // management operations require access and reject unauthorized callers.
+  return mcpAccess("use") === "allowed";
 }

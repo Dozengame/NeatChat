@@ -16,11 +16,19 @@ const categories = [
 ] as const;
 
 function jumpTo(target: HTMLElement | null) {
-  if (!target) return;
+  const scroller = target?.closest<HTMLElement>("[data-settings-scroll]");
+  if (!target || !scroller) return;
   const details = target.closest("details");
   if (details) details.open = true;
   target.focus({ preventScroll: true });
-  target.scrollIntoView?.({ block: "center" });
+  // scrollIntoView also moves overflow-hidden ancestors, including the
+  // mobile app shell. Only the list below the navigation owns this scroll.
+  const rect = target.getBoundingClientRect();
+  const relativeTop = rect.top - scroller.getBoundingClientRect().top;
+  const inset = target.matches("section")
+    ? parseFloat(getComputedStyle(scroller).paddingTop) || 0
+    : Math.max(0, (scroller.clientHeight - rect.height) / 2);
+  scroller.scrollTop += relativeTop - inset;
 }
 
 // Search only exposed labels. Never index field values, secrets or drafts.
