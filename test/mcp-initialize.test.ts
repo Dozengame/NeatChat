@@ -143,6 +143,21 @@ describe("MCP initialization", () => {
     }
   });
 
+  test("reports unavailable without granting access to protected MCP actions", async () => {
+    const actions = await import("../app/mcp/actions");
+    await expect(actions.isMcpEnabled()).resolves.toBe(true);
+
+    mockServerSideConfig.enableMcp = false;
+    await expect(actions.isMcpEnabled()).resolves.toBe(false);
+    await expect(actions.getAllTools()).rejects.toThrow("MCP is disabled");
+
+    mockServerSideConfig.enableMcp = true;
+    mockServerSideConfig.needCode = true;
+    await expect(actions.isMcpEnabled()).resolves.toBe(false);
+    await expect(actions.initializeMcpSystem()).rejects.toThrow("Unauthorized");
+    expect(createClient).not.toHaveBeenCalled();
+  });
+
   test("reuses the same in-flight initialization", async () => {
     const { initializeMcpSystem } = await import("../app/mcp/actions");
 
@@ -870,6 +885,7 @@ describe("MCP initialization", () => {
       `${codeHash}.${hashWithSecret(codeHash, "mcp-auth-test-secret")}`;
 
     mockCookieValue = cookieFor(normalHash);
+    await expect(actions.isMcpEnabled()).resolves.toBe(true);
     await expect(actions.getMcpManagementAccess()).resolves.toBe("denied");
     // Chat users must not receive raw headers, environment or URLs, even
     // when joining another caller's initialization of an existing client.
@@ -913,6 +929,7 @@ describe("MCP initialization", () => {
     );
 
     mockCookieValue = cookieFor(adminHash);
+    await expect(actions.isMcpEnabled()).resolves.toBe(true);
     await expect(actions.getMcpManagementAccess()).resolves.toBe("allowed");
     await expect(actions.initializeMcpSystem()).resolves.toBeUndefined();
     await expect(actions.activateMcpClient("demo")).resolves.toBeUndefined();
@@ -925,6 +942,7 @@ describe("MCP initialization", () => {
     await expect(actions.deactivateMcpClient("demo")).resolves.toBeUndefined();
 
     mockCookieValue = `${normalHash}.forged-signature`;
+    await expect(actions.isMcpEnabled()).resolves.toBe(false);
     await expect(actions.initializeMcpSystem()).rejects.toThrow("Unauthorized");
     await expect(actions.getAllTools()).rejects.toThrow("Unauthorized");
     mockServerSideConfig.enableMcp = false;
