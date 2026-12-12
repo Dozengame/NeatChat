@@ -7,6 +7,9 @@ import type { LocaleType } from "./index";
 const isApp = !!getClientConfig()?.isApp;
 const en: LocaleType = {
   Startup: {
+    ChatFailed: "Couldn’t load local conversations",
+    ChatHint:
+      "Saving is paused to protect your history. Check browser storage permissions and try again.",
     ConfigFailed: "Couldn’t load service settings",
     ConfigHint:
       "Check your connection and try again. Saved chats are still on this device.",
@@ -54,6 +57,8 @@ const en: LocaleType = {
     ChatItemCount: (count: number) => `${count} messages`,
   },
   Chat: {
+    ClearIncomplete:
+      "Some local data or cached images could not be removed. The page will reload. Check browser storage permissions and try again.",
     PersistenceFailed:
       "Failed to save this conversation. Recent changes may be lost after refresh",
     SubTitle: (count: number) => `${count} messages`,
@@ -1340,6 +1345,10 @@ const en: LocaleType = {
     Circle: "Circle tool",
     Color: "Color",
     BrushSize: "Brush size",
+    ZoomIn: "Zoom in 2×",
+    FitImage: "Fit image",
+    Fit: "Fit",
+    PanImage: "Pan image",
     ChooseColor: (color: string) => `Choose color ${color}`,
     ChooseBrushSize: (size: number) => `Choose brush size ${size}`,
   },

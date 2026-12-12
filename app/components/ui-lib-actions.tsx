@@ -2,7 +2,7 @@ import styles from "./ui-lib.module.scss";
 import ConfirmIcon from "../icons/confirm.svg";
 import CancelIcon from "../icons/cancel.svg";
 
-import { CSSProperties } from "react";
+import { CSSProperties, useState } from "react";
 import { createRoot } from "react-dom/client";
 import Image from "next/image";
 
@@ -133,47 +133,50 @@ export function showPrompt(
   };
 
   return new Promise<string>((resolve) => {
-    let userInput = value;
+    function PromptDialog() {
+      const [userInput, setUserInput] = useState(value);
+      return (
+        <Modal
+          title={content}
+          actions={[
+            <IconButton
+              key="cancel"
+              text={Locale.UI.Cancel}
+              onClick={() => {
+                closeModal();
+              }}
+              icon={<CancelIcon />}
+              bordered
+              shadow
+              tabIndex={0}
+            ></IconButton>,
+            <IconButton
+              key="confirm"
+              text={Locale.UI.Confirm}
+              type="primary"
+              onClick={() => {
+                resolve(userInput);
+                closeModal();
+              }}
+              icon={<ConfirmIcon />}
+              bordered
+              shadow
+              tabIndex={0}
+            ></IconButton>,
+          ]}
+          onClose={closeModal}
+        >
+          <PromptInput
+            onChange={setUserInput}
+            value={userInput}
+            rows={rows}
+            ariaLabel={options?.ariaLabel}
+          ></PromptInput>
+        </Modal>
+      );
+    }
 
-    root.render(
-      <Modal
-        title={content}
-        actions={[
-          <IconButton
-            key="cancel"
-            text={Locale.UI.Cancel}
-            onClick={() => {
-              closeModal();
-            }}
-            icon={<CancelIcon />}
-            bordered
-            shadow
-            tabIndex={0}
-          ></IconButton>,
-          <IconButton
-            key="confirm"
-            text={Locale.UI.Confirm}
-            type="primary"
-            onClick={() => {
-              resolve(userInput);
-              closeModal();
-            }}
-            icon={<ConfirmIcon />}
-            bordered
-            shadow
-            tabIndex={0}
-          ></IconButton>,
-        ]}
-        onClose={closeModal}
-      >
-        <PromptInput
-          onChange={(val) => (userInput = val)}
-          value={value}
-          rows={rows}
-          ariaLabel={options?.ariaLabel}
-        ></PromptInput>
-      </Modal>,
-    );
+    root.render(<PromptDialog />);
   });
 }
 

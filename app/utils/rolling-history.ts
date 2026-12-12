@@ -1,4 +1,6 @@
 import SparkMD5 from "spark-md5";
+import { tryExtractMcpJson } from "../mcp/utils";
+import { getMessageTextContentWithoutThinking } from "../utils";
 import type { ChatMessage } from "../store/chat-types";
 import {
   estimateOpenAIContextTokens,
@@ -33,6 +35,17 @@ export function hasClosedResponsesFunctionTrace(message: ChatMessage) {
   return Array.from(callIds).every((callId) => outputIds.has(callId));
 }
 
+export function hasToolTrace(reply: ChatMessage) {
+  return (
+    reply.role === "assistant" &&
+    (!!reply.tools?.length ||
+      !!reply.openaiResponsesRecoveryPending ||
+      hasClosedResponsesFunctionTrace(reply) ||
+      tryExtractMcpJson(getMessageTextContentWithoutThinking(reply))?.mcp
+        ?.method === "tools/call")
+  );
+}
+
 export function isToolRetryBlocked(
   messages: ChatMessage[],
   requestIndex: number,
@@ -42,13 +55,9 @@ export function isToolRetryBlocked(
   if (request.toolRetryBlocked) return true;
   return messages.some(
     (reply, index) =>
-      reply.role === "assistant" &&
       (reply.replyTo
         ? reply.replyTo === request.id
-        : index === requestIndex + 1) &&
-      (!!reply.tools?.length ||
-        !!reply.openaiResponsesRecoveryPending ||
-        hasClosedResponsesFunctionTrace(reply)),
+        : index === requestIndex + 1) && hasToolTrace(reply),
   );
 }
 

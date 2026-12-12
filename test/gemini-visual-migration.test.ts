@@ -18598,7 +18598,7 @@ describe("Gemini visual migration shell", () => {
       /const \[previewImageDialogLabel, setPreviewImageDialogLabel\] =\s*useState\(\s*getImagePreviewDialogLabel\(\),?\s*\);/,
     );
     expect(chat).toMatch(
-      /const openImagePreview = useCallback\(\s*\(\s*src: string,\s*options\?: \{ trigger\?: HTMLButtonElement \| null; label\?: string \},\s*\) => \{[\s\S]*imagePreviewTriggerRef\.current = options\?\.trigger \?\? null;[\s\S]*setPreviewImageActionLabels\(getImageActionLabels\(options\?\.label\)\);[\s\S]*setPreviewImageAlt\(getImagePreviewAlt\(options\?\.label\)\);[\s\S]*setPreviewImageDialogLabel\(getImagePreviewDialogLabel\(options\?\.label\)\);[\s\S]*setPreviewImage\(src\);[\s\S]*\},\s*\[\]\s*\);/,
+      /const openImagePreview = useCallback\(\s*\(\s*src: string,\s*options\?: \{ trigger\?: HTMLButtonElement \| null; label\?: string \},\s*version\?: number,\s*\) => \{[\s\S]*imagePreviewTriggerRef\.current = options\?\.trigger \?\? null;[\s\S]*setPreviewImageActionLabels\(getImageActionLabels\(options\?\.label\)\);[\s\S]*setPreviewImageAlt\(getImagePreviewAlt\(options\?\.label\)\);[\s\S]*setPreviewImageDialogLabel\(getImagePreviewDialogLabel\(options\?\.label\)\);[\s\S]*setPreviewImage\(\{ src, version \}\);[\s\S]*\},\s*\[\]\s*\);/,
     );
     expect(chat).toMatch(
       /const closeImagePreview = useCallback\(\(\) => \{[\s\S]*setPreviewImage\(null\);[\s\S]*setPreviewImageActionLabels\(getImageActionLabels\(\)\);[\s\S]*setPreviewImageAlt\(getImagePreviewAlt\(\)\);[\s\S]*setPreviewImageDialogLabel\(getImagePreviewDialogLabel\(\)\);[\s\S]*requestAnimationFrame\(\(\) => \{[\s\S]*const previewTrigger = imagePreviewTriggerRef\.current;[\s\S]*if \(previewTrigger\?\.isConnected\) \{[\s\S]*previewTrigger\.focus\(\);[\s\S]*\}[\s\S]*imagePreviewTriggerRef\.current = null;[\s\S]*\}\);[\s\S]*\}, \[\]\);/,
@@ -18607,7 +18607,9 @@ describe("Gemini visual migration shell", () => {
       /const openMarkdownImagePreview = useCallback\(\s*\(src: string, label\?: string\) => openImagePreview\(src, \{ label \}\),\s*\[openImagePreview\],\s*\);/,
     );
     expect(chat).toContain("onPreviewImage={openMarkdownImagePreview}");
-    expect(chat).toContain("onPreview={openImagePreview}");
+    expect(chat).toContain("onPreview={previewMessageImage}");
+    expect(chat).toContain("openImagePreview(src, options, versionNumber)");
+    expect(chat).toContain("downloadImage(src, session.topic, versionNumber)");
     expect(markdown).toContain("props.onPreviewImage?.(src, alt);");
     expect(chat).toMatch(
       /const closePreview = \(event: KeyboardEvent\) => \{[\s\S]*if \(event\.key === "Escape"\) \{[\s\S]*event\.preventDefault\(\);[\s\S]*closeImagePreview\(\);[\s\S]*\}[\s\S]*\};/,
@@ -19605,7 +19607,7 @@ describe("Gemini visual migration shell", () => {
       'import {\n  MessageImageGallery,\n  MessageImagePreview,\n} from "./message-image-gallery";',
     );
     expect(chat).toMatch(
-      /messageImages\.length > 0[\s\S]*styles\["chat-message-media"\][\s\S]*messageImages\.length === 1[\s\S]*<MessageImagePreview[\s\S]*messageImages\.length > 1[\s\S]*<MessageImageGallery[\s\S]*images=\{messageImages\}[\s\S]*onPreview=\{openImagePreview\}[\s\S]*onDownload=\{downloadImage\}/,
+      /messageImages\.length > 0[\s\S]*styles\["chat-message-media"\][\s\S]*messageImages\.length === 1[\s\S]*<MessageImagePreview[\s\S]*messageImages\.length > 1[\s\S]*<MessageImageGallery[\s\S]*images=\{messageImages\}[\s\S]*onPreview=\{previewMessageImage\}[\s\S]*onDownload=\{downloadMessageImage\}/,
     );
     expect(chat).toContain("content={messageTextContent}");
     expect(chat).not.toContain("chat-message-item-images");

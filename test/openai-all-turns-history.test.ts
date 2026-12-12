@@ -116,6 +116,7 @@ describe.each(TOOL_MODELS)("%s all_turns history", (model) => {
   });
 
   test("includes scoped MCP capabilities and continues the mocked result once", async () => {
+    useChatStore.setState({ _hasHydrated: true, chatLoadFailed: false });
     (isMcpEnabled as jest.Mock).mockResolvedValue(true);
     (getAllTools as jest.Mock).mockResolvedValue([
       {

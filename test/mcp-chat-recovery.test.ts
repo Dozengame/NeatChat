@@ -50,7 +50,13 @@ import { DEFAULT_CONFIG, useAppConfig } from "../app/store/config";
 import { createMessage, useChatStore } from "../app/store/chat";
 import type { ChatOptions } from "../app/client/types";
 import Locale from "../app/locales";
-import { ServiceProvider } from "../app/constant";
+import { ServiceProvider, StoreKey } from "../app/constant";
+import {
+  applyHistoryEdit,
+  removeChatMessage,
+} from "../app/utils/context-boundary";
+import { rawIndexedDBStorage } from "../app/utils/indexedDB-storage";
+import { isToolRetryBlocked } from "../app/utils/rolling-history";
 
 function lookup(query: string) {
   return [
@@ -65,6 +71,26 @@ function lookup(query: string) {
 
 function afterTool() {
   return new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
+
+function nextToast() {
+  return new Promise<string>((resolve) =>
+    showToast.mockImplementationOnce(resolve),
+  );
+}
+
+function holdTool() {
+  let resolveTool!: (result: unknown) => void;
+  const result = new Promise<unknown>((resolve) => {
+    resolveTool = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    executeMcpAction.mockImplementationOnce(() => {
+      resolve();
+      return result;
+    });
+  });
+  return { started, resolveTool };
 }
 
 function provideDemoTools() {
@@ -110,7 +136,12 @@ describe("MCP chat recovery", () => {
       temporarySession: undefined,
       currentSessionIndex: -1,
       lastInput: "",
+      _hasHydrated: true,
     } as any);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
   });
 
   test("skips all tool requests when the server disables MCP, even after a change", async () => {
@@ -290,6 +321,193 @@ describe("MCP chat recovery", () => {
     expect(chat).not.toHaveBeenCalled();
   });
 
+  test("persists the original question before dispatch and blocks retry even after removing the replies", async () => {
+    provideDemoTools();
+    const store = useChatStore.getState();
+    await store.resetMcpCache();
+    const session = store.ensureCurrentSessionSaved();
+    let savedAtDispatch: string | null = null;
+    executeMcpAction.mockImplementationOnce(async () => {
+      savedAtDispatch = await rawIndexedDBStorage.getItem(StoreKey.Chat);
+      return { value: "stored once" };
+    });
+    chat
+      .mockImplementationOnce(async (options) =>
+        options.onFinish(lookup("first")),
+      )
+      .mockImplementationOnce(async (options) => options.onFinish("done"));
+
+    await store.onUserInput("first question");
+    await afterTool();
+    const [question] = session.messages;
+    expect(
+      JSON.parse(savedAtDispatch!).state.sessions[0].messages[0],
+    ).toMatchObject({
+      id: question.id,
+      role: "user",
+      toolRetryBlocked: true,
+    });
+    expect(session.messages.at(-1)?.content).toBe("done");
+
+    const retry = async () => {
+      showToast.mockClear();
+      await store.onUserInput("first question", [], false, {
+        retryOf: question.id,
+      });
+      expect(showToast).toHaveBeenCalledWith(
+        Locale.Chat.Actions.RetryToolTraceBlocked,
+      );
+      expect(chat).toHaveBeenCalledTimes(2);
+      expect(executeMcpAction).toHaveBeenCalledTimes(1);
+    };
+    await retry();
+    store.updateTargetSession(session, (live) => {
+      for (const reply of live.messages.slice(1))
+        removeChatMessage(live, reply.id);
+    });
+    expect(session.messages).toEqual([question]);
+    await retry();
+  });
+
+  test("blocks legacy MCP calls without treating other fenced messages as calls", async () => {
+    const store = useChatStore.getState();
+    const session = store.ensureCurrentSessionSaved();
+    const question = createMessage({ role: "user", content: "first question" });
+    const command = createMessage({
+      role: "assistant",
+      content: lookup("first"),
+    });
+    session.messages = [question, command];
+    await store.onUserInput("first question", [], false, {
+      retryOf: question.id,
+    });
+    expect(showToast).toHaveBeenCalledWith(
+      Locale.Chat.Actions.RetryToolTraceBlocked,
+    );
+    expect(chat).not.toHaveBeenCalled();
+    expect(executeMcpAction).not.toHaveBeenCalled();
+
+    for (const content of [
+      lookup("first").replace("tools/call", "tools/list"),
+      lookup("first").replace("json:mcp:other", "json"),
+      lookup("first").replace("json:mcp:other", "json:mcp-response:other"),
+      "```json:mcp:other\n{invalid}\n```",
+    ]) {
+      expect(isToolRetryBlocked([question, { ...command, content }], 0)).toBe(
+        false,
+      );
+    }
+  });
+
+  test.each(["single", "batch"])(
+    "preserves a legacy tool guard after %s deletion",
+    (mode) => {
+      const session = useChatStore.getState().ensureCurrentSessionSaved();
+      const question = createMessage({ role: "user", content: "save" });
+      const reply = createMessage({
+        role: "assistant",
+        content: lookup("save"),
+      });
+      session.messages = [question, reply];
+      if (mode === "single") removeChatMessage(session, reply.id);
+      else applyHistoryEdit(session, [{ ...question }]);
+      expect(isToolRetryBlocked(session.messages, 0)).toBe(true);
+    },
+  );
+
+  test("does not dispatch a generic tool if saving the retry block fails", async () => {
+    provideDemoTools();
+    const store = useChatStore.getState();
+    await store.resetMcpCache();
+    await store.onUserInput("first question");
+    jest.spyOn(console, "error").mockImplementation(() => {});
+    const save = jest
+      .spyOn(rawIndexedDBStorage, "setItem")
+      .mockRejectedValueOnce(new Error("disk full"));
+    const failure = nextToast();
+    chat.mock.calls[0][0].onFinish(lookup("first"));
+    await expect(failure).resolves.toBe(Locale.Mcp.Chat.ToolFailure);
+
+    expect(save).toHaveBeenCalledWith(
+      StoreKey.Chat,
+      expect.stringContaining('"toolRetryBlocked":true'),
+    );
+    expect(executeMcpAction).not.toHaveBeenCalled();
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(store.currentSession().messages[1]).toMatchObject({
+      streaming: false,
+      isError: true,
+    });
+    const question = store.currentSession().messages[0];
+    expect(question.toolRetryBlocked).toBeUndefined();
+    await store.onUserInput("first question", [], false, {
+      retryOf: question.id,
+    });
+    expect(chat).toHaveBeenCalledTimes(2);
+  });
+
+  test.each(["edit-question", "revoke-default"])(
+    "does not dispatch after %s during the retry-block write",
+    async (change) => {
+      provideDemoTools();
+      const store = useChatStore.getState();
+      await store.resetMcpCache();
+      await store.onUserInput("first question");
+      const session = store.currentSession();
+      const save = rawIndexedDBStorage.setItem.bind(rawIndexedDBStorage);
+      const write = jest
+        .spyOn(rawIndexedDBStorage, "setItem")
+        .mockImplementationOnce(async (name, value) => {
+          await save(name, value);
+          if (change === "edit-question")
+            session.messages[0].content = "changed";
+          else
+            getMcpChatServerStates.mockResolvedValue({
+              other: { status: "active", chatDefaultEnabled: false },
+            });
+        });
+      const failure = nextToast();
+      chat.mock.calls[0][0].onFinish(lookup("first"));
+      await expect(failure).resolves.toBe(Locale.Mcp.Chat.ToolFailure);
+
+      expect(write).toHaveBeenCalledWith(
+        StoreKey.Chat,
+        expect.stringContaining('"toolRetryBlocked":true'),
+      );
+      expect(executeMcpAction).not.toHaveBeenCalled();
+      expect(chat).toHaveBeenCalledTimes(1);
+      expect(isToolRetryBlocked(session.messages, 0)).toBe(false);
+      await afterTool();
+      const saved = await rawIndexedDBStorage.getItem(StoreKey.Chat);
+      expect(
+        JSON.parse(saved!).state.sessions[0].messages[0].toolRetryBlocked,
+      ).toBeUndefined();
+    },
+  );
+
+  test("a failed checkpoint for a later tool never unlocks the first action", async () => {
+    provideDemoTools();
+    const store = useChatStore.getState();
+    await store.resetMcpCache();
+    jest.spyOn(console, "error").mockImplementation(() => {});
+    const failure = nextToast();
+    executeMcpAction.mockResolvedValueOnce({ value: "saved" });
+    chat
+      .mockImplementationOnce(async (options) =>
+        options.onFinish(lookup("first")),
+      )
+      .mockImplementationOnce(async (options) => {
+        jest
+          .spyOn(rawIndexedDBStorage, "setItem")
+          .mockRejectedValueOnce(new Error("disk full"));
+        options.onFinish(lookup("second"));
+      });
+    await store.onUserInput("first question");
+    await expect(failure).resolves.toBe(Locale.Mcp.Chat.ToolFailure);
+    expect(executeMcpAction).toHaveBeenCalledTimes(1);
+    expect(store.currentSession().messages[0].toolRetryBlocked).toBe(true);
+  });
+
   test("settles a failed generic tool call in its original session", async () => {
     provideDemoTools();
     executeMcpAction.mockRejectedValueOnce(
@@ -306,11 +524,11 @@ describe("MCP chat recovery", () => {
       "```",
     ].join("\n");
     chat.mockImplementationOnce(async (options) => options.onFinish(command));
+    const failure = nextToast();
     await useChatStore
       .getState()
       .onUserInput("look up", [], false, { mcpClientIds: ["demo"] });
-    await Promise.resolve();
-    await Promise.resolve();
+    await expect(failure).resolves.toBe(Locale.Mcp.Chat.ToolFailure);
 
     expect(executeMcpAction).toHaveBeenCalledTimes(1);
     const message = session.messages[1];
@@ -321,17 +539,19 @@ describe("MCP chat recovery", () => {
     });
     expect(message.content).not.toContain("private upstream detail");
     expect(showToast).toHaveBeenCalledWith(Locale.Mcp.Chat.ToolFailure);
+    await useChatStore.getState().onUserInput("look up", [], false, {
+      retryOf: session.messages[0].id,
+    });
+    expect(showToast).toHaveBeenLastCalledWith(
+      Locale.Chat.Actions.RetryToolTraceBlocked,
+    );
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(executeMcpAction).toHaveBeenCalledTimes(1);
   });
 
   test("continues a successful generic tool result in its original session", async () => {
     provideDemoTools();
-    let resolveTool!: (result: unknown) => void;
-    executeMcpAction.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveTool = resolve;
-        }),
-    );
+    const { started, resolveTool } = holdTool();
     await useChatStore.getState().resetMcpCache();
 
     const originalSession = useChatStore.getState().ensureCurrentSessionSaved();
@@ -352,6 +572,7 @@ describe("MCP chat recovery", () => {
         systemPrompt: "only use this turn",
         openaiSearchInput: "do not browse",
       });
+    await started;
     useChatStore.getState().newSession();
     const unrelatedSession = useChatStore.getState().currentSession();
 
@@ -394,17 +615,12 @@ describe("MCP chat recovery", () => {
   ])("keeps completed tool output on this device after %s", async (change) => {
     provideDemoTools();
     await useChatStore.getState().resetMcpCache();
-    let resolveTool!: (result: unknown) => void;
-    executeMcpAction.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveTool = resolve;
-        }),
-    );
+    const { started, resolveTool } = holdTool();
     chat.mockImplementationOnce(async (options) =>
       options.onFinish(lookup("first")),
     );
     await useChatStore.getState().onUserInput("first question");
+    await started;
     const session = useChatStore.getState().currentSession();
     expect(executeMcpAction).toHaveBeenCalledTimes(1);
     if (change === "switch-model")
@@ -462,17 +678,12 @@ describe("MCP chat recovery", () => {
     await useChatStore.getState().resetMcpCache();
     const session = useChatStore.getState().ensureCurrentSessionSaved();
     session.mask.plugin = ["demo"];
-    let resolveTool!: (result: unknown) => void;
-    executeMcpAction.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveTool = resolve;
-        }),
-    );
+    const { started, resolveTool } = holdTool();
     chat.mockImplementationOnce(async (options) =>
       options.onFinish(lookup("first")),
     );
     await useChatStore.getState().onUserInput("first question");
+    await started;
     // Plugin schema preparation runs between tool completion and dispatch.
     getAsTools.mockImplementationOnce(() => {
       session.mask.modelConfig.model = "gpt-6.3-astra";

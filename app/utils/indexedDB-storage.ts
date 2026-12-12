@@ -19,10 +19,12 @@ class IndexedDBStorage implements StateStorage {
       if (pending !== null) return pending;
     }
     try {
-      const value = (await get(name)) || localStorage.getItem(name);
-      return value;
+      return (await get(name)) ?? localStorage.getItem(name);
     } catch (error) {
-      return localStorage.getItem(name);
+      const fallback = localStorage.getItem(name);
+      // A failed read is not evidence of an empty conversation database.
+      if (!this.validateHydration && fallback === null) throw error;
+      return fallback;
     }
   }
 

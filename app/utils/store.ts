@@ -32,16 +32,20 @@ export function createPersistStore<T extends object, M>(
     set: SetStoreState<T & MakeUpdater<T>>,
     get: () => T & MakeUpdater<T>,
   ) => M,
-  persistOptions: SecondParam<typeof persist<T & M & MakeUpdater<T>>>,
+  persistOptions: SecondParam<typeof persist<T & M & MakeUpdater<T>>> & {
+    onHydrationError?: (error: unknown) => void;
+  },
 ) {
   persistOptions.storage ??= createJSONStorage(() => indexedDBStorage);
-  const oldOonRehydrateStorage = persistOptions?.onRehydrateStorage;
-  persistOptions.onRehydrateStorage = (state) => {
-    const oldResult = oldOonRehydrateStorage?.(state);
-    // @ts-ignore
-    return () => {
-      if (typeof oldResult === "function") {
-        oldResult();
+  const { onHydrationError, ...options } = persistOptions;
+  const { onRehydrateStorage } = options;
+  options.onRehydrateStorage = (state) => {
+    const done = onRehydrateStorage?.(state);
+    return (restored, error) => {
+      if (typeof done === "function") done(restored, error);
+      if (!restored && onHydrationError) {
+        onHydrationError(error);
+        return;
       }
       state.setHasHydrated(true);
     };
@@ -78,7 +82,7 @@ export function createPersistStore<T extends object, M>(
           } as M & MakeUpdater<T>;
         },
       ),
-      persistOptions as any,
+      options as any,
     ),
   );
 }

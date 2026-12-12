@@ -6,6 +6,8 @@ const isApp = !!getClientConfig()?.isApp;
 
 const cn = {
   Startup: {
+    ChatFailed: "暂时无法读取本地会话",
+    ChatHint: "为避免覆盖已有记录，已暂停保存。请检查浏览器的存储权限后重试。",
     ConfigFailed: "暂时无法加载服务配置",
     ConfigHint: "请检查网络连接后重试。已保存的会话仍保留在本机。",
     Retry: "重试",
@@ -48,6 +50,8 @@ const cn = {
     ChatItemCount: (count: number) => `${count} 条消息`,
   },
   Chat: {
+    ClearIncomplete:
+      "部分本地数据或图片缓存未能清除。页面将重新加载，请检查浏览器的存储权限后重试。",
     PersistenceFailed: "会话保存失败，最近的更改可能会在刷新后丢失",
     SubTitle: (count: number) => `共 ${count} 条对话`,
     EditMessage: {
@@ -1305,6 +1309,10 @@ const cn = {
     Circle: "圆形工具",
     Color: "颜色",
     BrushSize: "笔刷大小",
+    ZoomIn: "放大 2 倍",
+    FitImage: "适应窗口",
+    Fit: "适应",
+    PanImage: "拖动图片",
     ChooseColor: (color: string) => `选择颜色 ${color}`,
     ChooseBrushSize: (size: number) => `选择笔刷大小 ${size}`,
   },
