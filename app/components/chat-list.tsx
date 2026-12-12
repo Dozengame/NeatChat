@@ -1,4 +1,4 @@
-import DeleteIcon from "../icons/delete.svg";
+/* eslint-disable @next/next/no-img-element */
 import styles from "./home.module.scss";
 import {
   DragDropContext,
@@ -22,15 +22,16 @@ import {
   type CSSProperties,
   type HTMLAttributes,
 } from "react";
-import { Link, useLocation, useNavigate } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import { shallow } from "zustand/shallow";
 
-import { useChatStore } from "../store/chat";
+import { useChatStore, type ChatSession } from "../store/chat";
 import Locale from "../locales";
-import { Path } from "../constant";
+import { ConversationCopy as copy } from "../locales/conversations";
+import { CACHE_URL_PREFIX, Path } from "../constant";
 import { MaskAvatar } from "./mask";
-import { showConfirm } from "./ui-lib-actions";
-import { useCompactScreen } from "../utils";
+import { showToast } from "./ui-lib-actions";
+import { getMessageImages, useCompactScreen } from "../utils";
 import clsx from "clsx";
 
 const CHAT_LIST_VIRTUAL_THRESHOLD = 100;
@@ -46,26 +47,75 @@ type ChatListItem = {
   count: number;
   avatar: string;
   model: string;
+  pinned?: boolean;
+  messages: ChatSession["messages"];
+  tailVersion?: ChatSession["messages"][number]["imageVersion"];
 };
 
-type ChatItemProps = {
-  title: string;
-  count: number;
-  lastUpdate: number;
+// Never fetch historical third-party URLs just because the sidebar opened.
+function localThumbnail(messages: ChatSession["messages"]) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (
+      message.isMcpResponse ||
+      message.streaming ||
+      message.isError ||
+      !Array.isArray(message.content)
+    )
+      continue;
+    const thumbnail = message.imageVersion?.thumbnail;
+    if (thumbnail && /^data:image\/(?:png|jpe?g|webp);base64,/i.test(thumbnail))
+      return thumbnail;
+    for (const url of getMessageImages(message)) {
+      if (/^data:image\/(?:png|jpe?g|webp|gif);base64,/i.test(url)) return url;
+      try {
+        const parsed = new URL(url, window.location.href);
+        if (
+          parsed.origin === window.location.origin &&
+          parsed.pathname.startsWith(CACHE_URL_PREFIX + "/")
+        )
+          return url;
+      } catch {
+        // Skip invalid URLs in older backups.
+      }
+    }
+  }
+}
+
+export function groupConversations(sessions: ChatSession[], archived: boolean) {
+  const pinned: ChatListItem[] = [];
+  const regular: ChatListItem[] = [];
+  for (const session of sessions) {
+    if (!!session.archived !== archived) continue;
+    (session.pinned ? pinned : regular).push({
+      id: session.id,
+      title: session.topic,
+      lastUpdate: session.lastUpdate,
+      count: session.messages.length,
+      avatar: session.mask.avatar,
+      model: session.mask.modelConfig.model,
+      pinned: session.pinned,
+      messages: session.messages,
+      tailVersion: session.messages.at(-1)?.imageVersion,
+    });
+  }
+  return pinned.concat(regular);
+}
+
+type ChatItemProps = ChatListItem & {
   selected: boolean;
-  id: string;
   index: number;
   narrow?: boolean;
-  avatar: string;
-  model: string;
   totalCount?: number;
-  onSelect: (index: number) => void;
-  onDelete: (index: number) => void | Promise<void>;
+  onSelect: (id: string) => void;
+  onManage: (id: string) => void;
   virtualStyle?: CSSProperties;
 };
 
 function ChatItemBody(props: ChatItemProps & { provided: DraggableProvided }) {
   const draggableRef = useRef<HTMLDivElement | null>(null);
+  // Compute only for mounted rows. ChatItem is memoized and the list can be virtual.
+  const thumbnail = localThumbnail(props.messages);
   const { pathname: currentPath } = useLocation();
   const isCurrentChatItem =
     props.selected && (currentPath === Path.Chat || currentPath === Path.Home);
@@ -100,7 +150,7 @@ function ChatItemBody(props: ChatItemProps & { provided: DraggableProvided }) {
       <Link
         to={Path.Chat}
         className={styles["chat-item-link"]}
-        onClick={() => props.onSelect(props.index)}
+        onClick={() => props.onSelect(props.id)}
         {...(props.provided.dragHandleProps ?? {})}
         aria-label={`${props.title}, ${Locale.ChatItem.ChatItemCount(
           props.count,
@@ -116,17 +166,39 @@ function ChatItemBody(props: ChatItemProps & { provided: DraggableProvided }) {
             </div>
           </div>
         ) : (
-          <>
-            <div className={styles["chat-item-title"]}>{props.title}</div>
-            <div className={styles["chat-item-info"]}>
-              <div className={styles["chat-item-count"]}>
-                {Locale.ChatItem.ChatItemCount(props.count)}
-              </div>
-              <div className={styles["chat-item-date"]}>
-                {new Date(props.lastUpdate).toLocaleString()}
+          <div className={styles["chat-item-summary"]}>
+            {thumbnail && (
+              <img
+                key={thumbnail.slice(-64)}
+                src={thumbnail}
+                alt=""
+                width={34}
+                height={34}
+                loading="lazy"
+                decoding="async"
+                onError={(e) => {
+                  e.currentTarget.hidden = true;
+                }}
+              />
+            )}
+            <div className={styles["chat-item-details"]}>
+              <div className={styles["chat-item-title"]}>{props.title}</div>
+              <div className={styles["chat-item-info"]}>
+                {props.pinned && (
+                  <span className={styles["pin-label"]}>{copy.pinned}</span>
+                )}
+                <div className={styles["chat-item-count"]}>
+                  {Locale.ChatItem.ChatItemCount(props.count)}
+                </div>
+                <div className={styles["chat-item-date"]}>
+                  {new Date(props.lastUpdate).toLocaleDateString(undefined, {
+                    month: "short",
+                    day: "numeric",
+                  })}
+                </div>
               </div>
             </div>
-          </>
+          </div>
         )}
       </Link>
 
@@ -134,13 +206,15 @@ function ChatItemBody(props: ChatItemProps & { provided: DraggableProvided }) {
         type="button"
         className={styles["chat-item-delete"]}
         onClick={(event) => {
-          void props.onDelete(props.index);
+          props.onManage(props.id);
           event.preventDefault();
           event.stopPropagation();
         }}
-        aria-label={Locale.Home.DeleteChat}
+        aria-label={`${copy.actions} · ${props.title}`}
+        aria-haspopup="dialog"
+        title={copy.actions}
       >
-        <DeleteIcon />
+        <span aria-hidden="true">•••</span>
       </button>
     </div>
   );
@@ -161,7 +235,7 @@ type VirtualChatListData = {
   selectedIndex: number;
   narrow?: boolean;
   onSelect: ChatItemProps["onSelect"];
-  onDelete: ChatItemProps["onDelete"];
+  onManage: ChatItemProps["onManage"];
 };
 
 function VirtualChatRow({ data, index, style }: ListChildComponentProps) {
@@ -176,7 +250,7 @@ function VirtualChatRow({ data, index, style }: ListChildComponentProps) {
       selected={index === rowData.selectedIndex}
       narrow={rowData.narrow}
       onSelect={rowData.onSelect}
-      onDelete={rowData.onDelete}
+      onManage={rowData.onManage}
       totalCount={rowData.items.length}
       virtualStyle={style}
     />
@@ -220,27 +294,144 @@ function useVirtualListHeight(enabled: boolean) {
   return { height, viewportRef };
 }
 
+function ConversationActions({
+  session,
+  onClose,
+}: {
+  session: ChatSession;
+  onClose: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [title, setTitle] = useState(session.topic);
+  const [deleting, setDeleting] = useState(false);
+  useEffect(() => {
+    const dialog = dialogRef.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+
+  function update(change: (target: ChatSession) => void) {
+    useChatStore.getState().updateTargetSession(session, change);
+    onClose();
+  }
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className={styles["conversation-actions"]}
+      aria-label={copy.actions}
+      onCancel={onClose}
+      onKeyDown={(event) => event.stopPropagation()}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      {deleting ? (
+        <div>
+          <strong>{Locale.Home.DeleteChat}</strong>
+          <p>{session.topic}</p>
+          <div className={styles["action-row"]}>
+            <button type="button" onClick={onClose}>
+              {Locale.UI.Cancel}
+            </button>
+            <button
+              type="button"
+              className={styles["danger"]}
+              onClick={() => {
+                const store = useChatStore.getState();
+                const index = store.sessions.findIndex(
+                  (item) => item.id === session.id,
+                );
+                if (index !== -1) store.deleteSession(index);
+                onClose();
+              }}
+            >
+              {Locale.Chat.Actions.Delete}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (title.trim())
+              update((target) => {
+                target.topic = title.trim();
+              });
+          }}
+        >
+          <div className={styles["action-row"]}>
+            <strong>{copy.actions}</strong>
+            <button type="button" onClick={onClose}>
+              {Locale.UI.Close}
+            </button>
+          </div>
+          <label htmlFor="conversation-title">{Locale.Chat.Rename}</label>
+          <div className={styles["action-row"]}>
+            <input
+              id="conversation-title"
+              value={title}
+              onChange={(event) => setTitle(event.target.value)}
+            />
+            <button
+              type="submit"
+              disabled={!title.trim() || title.trim() === session.topic}
+            >
+              {Locale.UI.Confirm}
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              update((target) => {
+                target.pinned = !target.pinned;
+              })
+            }
+          >
+            {session.pinned ? copy.unpin : copy.pin}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              update((target) => {
+                target.archived = !target.archived;
+              })
+            }
+          >
+            {session.archived ? copy.restore : copy.archive}
+          </button>
+          <button
+            type="button"
+            className={styles["danger"]}
+            aria-label={Locale.Home.DeleteChat}
+            onClick={() => setDeleting(true)}
+          >
+            {Locale.Chat.Actions.Delete}
+          </button>
+        </form>
+      )}
+    </dialog>
+  );
+}
+
 export function ChatList(props: { narrow?: boolean }) {
   const chatListSource = useChatStore(
     (state) => [state.sessionListRevision, state.sessions] as const,
     shallow,
   );
-  const items = useMemo<ChatListItem[]>(() => {
-    const sessions = chatListSource[1];
-    return sessions.map((session) => ({
-      id: session.id,
-      title: session.topic,
-      lastUpdate: session.lastUpdate,
-      count: session.messages.length,
-      avatar: session.mask.avatar,
-      model: session.mask.modelConfig.model,
-    }));
-  }, [chatListSource]);
-  const selectedIndex = useChatStore((state) => state.currentSessionIndex);
-  const selectSession = useChatStore((state) => state.selectSession);
-  const moveSession = useChatStore((state) => state.moveSession);
-  const deleteSession = useChatStore((state) => state.deleteSession);
-  const navigate = useNavigate();
+  const [archived, setArchived] = useState(false);
+  const [managedId, onManage] = useState<string>();
+  const managed = managedId
+    ? chatListSource[1].find((s) => s.id === managedId)
+    : undefined;
+  const items = useMemo(
+    () => groupConversations(chatListSource[1], archived),
+    [chatListSource, archived],
+  );
+  const selectedId = useChatStore(
+    (state) => state.sessions[state.currentSessionIndex]?.id,
+  );
+  const selectedIndex = items.findIndex((item) => item.id === selectedId);
   const isCompactScreen = useCompactScreen();
   const shouldVirtualize = items.length > CHAT_LIST_VIRTUAL_THRESHOLD;
   const { height, viewportRef } = useVirtualListHeight(shouldVirtualize);
@@ -256,24 +447,11 @@ export function ChatList(props: { narrow?: boolean }) {
     }
   }, [items.length, selectedIndex, shouldVirtualize]);
 
-  const onSelect = useCallback(
-    (index: number) => {
-      navigate(Path.Chat);
-      selectSession(index);
-    },
-    [navigate, selectSession],
-  );
-  const onDelete = useCallback(
-    async (index: number) => {
-      if (
-        (!props.narrow && !isCompactScreen) ||
-        (await showConfirm(Locale.Home.DeleteChat))
-      ) {
-        deleteSession(index);
-      }
-    },
-    [deleteSession, isCompactScreen, props.narrow],
-  );
+  const onSelect = useCallback((id: string) => {
+    const store = useChatStore.getState();
+    const index = store.sessions.findIndex((session) => session.id === id);
+    if (index >= 0) store.selectSession(index);
+  }, []);
   const onDragEnd: OnDragEndResponder = useCallback(
     (result) => {
       const { destination, source } = result;
@@ -284,9 +462,19 @@ export function ChatList(props: { narrow?: boolean }) {
       ) {
         return;
       }
-      moveSession(source.index, destination.index);
+      const moved = items[source.index];
+      const target = items[destination.index];
+      if (!moved || !target || moved.id !== result.draggableId) return;
+      if (!!moved.pinned !== !!target.pinned) {
+        showToast(copy.moveWithinGroup);
+        return;
+      }
+      const store = useChatStore.getState();
+      const from = store.sessions.findIndex((s) => s.id === moved.id);
+      const to = store.sessions.findIndex((s) => s.id === target.id);
+      if (from >= 0 && to >= 0) store.moveSession(from, to);
     },
-    [moveSession],
+    [items],
   );
   const virtualData = useMemo<VirtualChatListData>(
     () => ({
@@ -294,9 +482,9 @@ export function ChatList(props: { narrow?: boolean }) {
       selectedIndex,
       narrow: props.narrow,
       onSelect,
-      onDelete,
+      onManage,
     }),
-    [items, onDelete, onSelect, props.narrow, selectedIndex],
+    [items, onSelect, props.narrow, selectedIndex],
   );
   const renderClone = useCallback(
     (
@@ -312,83 +500,123 @@ export function ChatList(props: { narrow?: boolean }) {
           selected={rubric.source.index === selectedIndex}
           narrow={props.narrow}
           onSelect={onSelect}
-          onDelete={onDelete}
+          onManage={onManage}
           provided={provided}
         />
       ) : null;
     },
-    [items, onDelete, onSelect, props.narrow, selectedIndex],
+    [items, onSelect, props.narrow, selectedIndex],
   );
 
   return (
-    <DragDropContext onDragEnd={onDragEnd}>
-      <Droppable
-        droppableId="chat-list"
-        mode={shouldVirtualize ? "virtual" : "standard"}
-        renderClone={shouldVirtualize ? renderClone : undefined}
-      >
-        {(provided, snapshot) =>
-          shouldVirtualize ? (
-            <div ref={viewportRef} className={styles["chat-list-viewport"]}>
-              <VirtualOuterPropsContext.Provider
-                value={{
-                  ...provided.droppableProps,
-                  role: "list",
-                  "aria-label": Locale.SearchChat.Page.Recent,
-                }}
-              >
-                <FixedSizeList
-                  className={styles["chat-list-virtual-scroll"]}
-                  height={height}
-                  itemCount={
-                    snapshot.isUsingPlaceholder
-                      ? items.length + 1
-                      : items.length
-                  }
-                  itemData={virtualData}
-                  itemKey={(index, data) =>
-                    (data as VirtualChatListData).items[index]?.id ??
-                    `placeholder-${index}`
-                  }
-                  itemSize={
-                    isCompactScreen
-                      ? CHAT_LIST_COMPACT_ROW_HEIGHT
-                      : CHAT_LIST_ROW_HEIGHT
-                  }
-                  outerElementType={VirtualOuterElement}
-                  outerRef={provided.innerRef}
-                  overscanCount={CHAT_LIST_OVERSCAN}
-                  ref={virtualListRef}
-                  width="100%"
+    <>
+      {!props.narrow && (
+        <div
+          className={styles["conversation-groups"]}
+          role="group"
+          aria-label={copy.groups}
+        >
+          <button
+            type="button"
+            aria-pressed={!archived}
+            onClick={() => setArchived(false)}
+          >
+            {Locale.SearchChat.Page.Recent}
+          </button>
+          <button
+            id="archive-label"
+            type="button"
+            aria-pressed={archived}
+            onClick={() => setArchived(true)}
+          >
+            {copy.archived}
+          </button>
+        </div>
+      )}
+      {archived && !items.length && (
+        <p className={styles["sidebar-section-label"]} role="status">
+          {copy.emptyArchive}
+        </p>
+      )}
+      {managed && (
+        <ConversationActions
+          key={managed.id}
+          session={managed}
+          onClose={() => onManage(undefined)}
+        />
+      )}
+      <DragDropContext onDragEnd={onDragEnd}>
+        <Droppable
+          droppableId="chat-list"
+          mode={shouldVirtualize ? "virtual" : "standard"}
+          renderClone={shouldVirtualize ? renderClone : undefined}
+        >
+          {(provided, snapshot) =>
+            shouldVirtualize ? (
+              <div ref={viewportRef} className={styles["chat-list-viewport"]}>
+                <VirtualOuterPropsContext.Provider
+                  value={{
+                    ...provided.droppableProps,
+                    role: "list",
+                    "aria-label": archived
+                      ? copy.archived
+                      : Locale.SearchChat.Page.Recent,
+                  }}
                 >
-                  {VirtualChatRow}
-                </FixedSizeList>
-              </VirtualOuterPropsContext.Provider>
-            </div>
-          ) : (
-            <div
-              className={styles["chat-list"]}
-              ref={provided.innerRef}
-              {...provided.droppableProps}
-              role="list"
-              aria-label={Locale.SearchChat.Page.Recent}
-            >
-              {items.map((item, index) => (
-                <ChatItem
-                  {...item}
-                  key={item.id}
-                  index={index}
-                  selected={index === selectedIndex}
-                  narrow={props.narrow}
-                  onSelect={onSelect}
-                  onDelete={onDelete}
-                />
-              ))}
-              {provided.placeholder}
-            </div>
-          )
-        }
-      </Droppable>
-    </DragDropContext>
+                  <FixedSizeList
+                    className={styles["chat-list-virtual-scroll"]}
+                    height={height}
+                    itemCount={
+                      snapshot.isUsingPlaceholder
+                        ? items.length + 1
+                        : items.length
+                    }
+                    itemData={virtualData}
+                    itemKey={(index, data) =>
+                      (data as VirtualChatListData).items[index]?.id ??
+                      `placeholder-${index}`
+                    }
+                    itemSize={
+                      isCompactScreen
+                        ? CHAT_LIST_COMPACT_ROW_HEIGHT
+                        : CHAT_LIST_ROW_HEIGHT
+                    }
+                    outerElementType={VirtualOuterElement}
+                    outerRef={provided.innerRef}
+                    overscanCount={CHAT_LIST_OVERSCAN}
+                    ref={virtualListRef}
+                    width="100%"
+                  >
+                    {VirtualChatRow}
+                  </FixedSizeList>
+                </VirtualOuterPropsContext.Provider>
+              </div>
+            ) : (
+              <div
+                className={styles["chat-list"]}
+                ref={provided.innerRef}
+                {...provided.droppableProps}
+                role="list"
+                aria-label={Locale.SearchChat.Page.Recent}
+                aria-labelledby={archived ? "archive-label" : undefined}
+              >
+                {items.map((item, index) => (
+                  <ChatItem
+                    {...item}
+                    key={item.id}
+                    index={index}
+                    selected={index === selectedIndex}
+                    narrow={props.narrow}
+                    onSelect={onSelect}
+                    onManage={onManage}
+                  />
+                ))}
+                {provided.placeholder}
+              </div>
+            )
+          }
+        </Droppable>
+      </DragDropContext>
+    </>
   );
 }

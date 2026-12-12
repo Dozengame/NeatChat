@@ -13,6 +13,8 @@ import { Modal } from "./ui-lib";
 export function McpMarketPage() {
   const {
     editingPreset,
+    stale,
+    retry,
     presetServers,
     state,
     addServer,
@@ -29,8 +31,18 @@ export function McpMarketPage() {
     setUserConfig,
   } = useMcpMarketController();
 
-  if (!state.mcpEnabled) {
-    return null;
+  if (!state.config) {
+    return (
+      <div className={styles["market-notice"]}>
+        <p role={state.error ? "alert" : "status"}>
+          {state.error ?? Locale.Mcp.Market.Loading}
+        </p>
+        {state.error && (
+          <IconButton bordered text={Locale.Startup.Retry} onClick={retry} />
+        )}
+        <IconButton text={Locale.UI.Close} onClick={navigateBack} />
+      </div>
+    );
   }
 
   return (
@@ -67,6 +79,7 @@ export function McpMarketPage() {
               <IconButton
                 icon={<CloseIcon />}
                 bordered
+                aria={Locale.UI.Close}
                 onClick={navigateBack}
                 disabled={state.isLoading}
               />
@@ -86,6 +99,16 @@ export function McpMarketPage() {
             />
           </div>
 
+          {stale && (
+            <div className={styles["market-notice"]} role="status">
+              <span>{Locale.Mcp.Market.Disconnected}</span>
+              <IconButton
+                text={Locale.Startup.Retry}
+                onClick={retry}
+                bordered
+              />
+            </div>
+          )}
           <ServerList
             clientStatuses={state.clientStatuses}
             config={state.config}
@@ -124,11 +147,20 @@ export function McpMarketPage() {
                 />,
               ]}
             >
-              <ConfigForm
-                preset={editingPreset}
-                userConfig={state.userConfig}
-                onUserConfigChange={setUserConfig}
-              />
+              <p role="status">
+                {state.loadingStates[state.editingServerId] ||
+                  Locale.Mcp.Market.Permissions}
+              </p>
+              <fieldset
+                className={styles["config-fields"]}
+                disabled={state.isLoading}
+              >
+                <ConfigForm
+                  preset={editingPreset}
+                  userConfig={state.userConfig}
+                  onUserConfigChange={setUserConfig}
+                />
+              </fieldset>
             </Modal>
           </div>
         )}
@@ -147,6 +179,14 @@ export function McpMarketPage() {
                 />,
               ]}
             >
+              {state.toolsError && (
+                <IconButton
+                  text={Locale.Startup.Retry}
+                  onClick={() =>
+                    state.viewingServerId && loadTools(state.viewingServerId)
+                  }
+                />
+              )}
               <ToolsList
                 error={state.toolsError}
                 isLoading={state.toolsLoading}

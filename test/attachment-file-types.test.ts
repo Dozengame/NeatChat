@@ -171,6 +171,15 @@ describe("attachment file type support", () => {
     });
   });
 
+  test("DALL-E generates from text only, while GPT Image accepts a reference", () => {
+    expect(isVisionModel("dall-e-3")).toBe(false);
+    expect(canSwitchToModelWithImageAttachments("dall-e-3", 1)).toBe(false);
+    expect(canSwitchToModelWithImageAttachments("dall-e-3", 0)).toBe(true);
+    expect(canSwitchToModelWithImageAttachments("gpt-image-2.5-flare", 1)).toBe(
+      true,
+    );
+  });
+
   test("treats gpt-5.5 as image-input capable", () => {
     expect(isVisionModel("gpt-5.5")).toBe(true);
   });

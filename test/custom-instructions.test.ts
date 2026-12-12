@@ -357,13 +357,7 @@ describe("custom instructions", () => {
     });
     (isMcpEnabled as jest.Mock).mockResolvedValue(true);
     await useChatStore.getState().resetMcpCache();
-    let resolveTools!: (tools: any[]) => void;
-    (getAllTools as jest.Mock).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveTools = resolve;
-        }),
-    );
+    (getAllTools as jest.Mock).mockClear();
 
     try {
       const pending = useChatStore
@@ -371,7 +365,7 @@ describe("custom instructions", () => {
         .onUserInput("Draw a panda", undefined, false, {
           mcpClientIds: ["deferred"],
         });
-      const finishPreflight = await waitForMcpPreload(() => resolveTools);
+      expect(getAllTools).not.toHaveBeenCalled();
       const session = useChatStore.getState().currentSession();
       const botMessage = session.messages.at(-1)!;
 
@@ -382,7 +376,6 @@ describe("custom instructions", () => {
         isError: false,
       });
 
-      finishPreflight([]);
       await pending;
       expect(chatMock).not.toHaveBeenCalled();
     } finally {

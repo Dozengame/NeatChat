@@ -1301,7 +1301,7 @@ describe("Gemini visual migration shell", () => {
     );
     const doSubmitBlock = readFunctionBlock(
       chat,
-      "const doSubmit = (userInput: string) =>",
+      "const doSubmit = (userInput: string, review = false) =>",
     );
     const promptHintsStart = chat.indexOf("export function PromptHints");
     const promptHintsFirstEffect = chat.indexOf(
@@ -1362,7 +1362,7 @@ describe("Gemini visual migration shell", () => {
       "aria-label={Locale.Chat.ChatToolMenu.SessionTools}",
     );
     expect(chatActionsViewBlock).toContain(
-      "text={Locale.Chat.ChatToolMenu.UploadImage}",
+      "Locale.Chat.ChatToolMenu.UploadImage",
     );
     expect(chatActionsViewBlock).toContain(
       "text={Locale.Chat.ChatToolMenu.UploadFile}",
@@ -1374,12 +1374,12 @@ describe("Gemini visual migration shell", () => {
       "text={Locale.Chat.InputActions.ToBottom}",
     );
     expect(chatActionsViewBlock).toContain(
-      "text={Locale.Chat.InputActions.Clear}",
+      "session.clearContextIndex === session.messages.length",
     );
     expect(chatActionsViewBlock).not.toContain(
       "text={Locale.Chat.InputActions.Prompt}",
     );
-    expect(chatActionsViewBlock).not.toContain(
+    expect(chatActionsViewBlock).toContain(
       "text={Locale.Chat.ShortcutKey.Title}",
     );
     expect(chat).toContain(
@@ -1591,7 +1591,7 @@ describe("Gemini visual migration shell", () => {
     );
     expect(chat).toContain("focusInitialModelMenuControl();");
     expect(chat).toContain("const frame = requestAnimationFrame(() => {");
-    expect(chat).toContain("if (expandedMobileModelSection) {");
+    expect(chat).toContain('if (expandedMobileModelSection === "reasoning") {');
     expect(chat).toContain("if (!showMobileModelSelector) return;");
     expect(chat).toContain("?.querySelector<HTMLElement>('[role=\"slider\"]')");
     expect(chat).toContain("?.focus({ preventScroll: true });");
@@ -1611,7 +1611,7 @@ describe("Gemini visual migration shell", () => {
       /styles\["chat-model-menu-switch-model"\][\s\S]{0,400}aria-controls=/,
     );
     expect(chat).toMatch(
-      /const headerModelsForMenu =\s*showEmptyState\s*\? emptyComposerMode === "image"\s*\? headerImageModels\s*:\s*headerChatModels\s*:\s*headerAvailableModels;/,
+      /const headerModelsForMenu =\s*\(\s*showEmptyState\s*\? emptyComposerMode === "image"\s*\? headerImageModels\s*:\s*headerChatModels\s*:\s*headerAvailableModels\s*\)\.filter\(/,
     );
     expect(chat).toMatch(
       /const modelChipAccessibleLabel = Locale\.Chat\.ModelMenu\.SelectModel\(\s*headerCurrentModelName,\s*`\$\{headerCurrentProviderName\} · \$\{currentModelDetail\}`,[\s\S]*\);/,
@@ -1640,12 +1640,14 @@ describe("Gemini visual migration shell", () => {
     );
     expect(chat).toContain("{isReasoningSectionExpanded ? (");
     expect(chat).toContain(") : isImageOptionsExpanded ? (");
-    expect(chat).toContain("<DiscreteOptionRail<OpenAIImageSize>");
-    expect(chat).toContain("<DiscreteOptionRail<OpenAIImageQuality>");
+    const imageControls = read("app/components/image-creation-controls.tsx");
+    expect(chat).toContain("<ImageOptions");
+    expect(imageControls).toContain("aria-pressed={props.size === size}");
+    expect(imageControls).toContain("aria-pressed={props.quality === q}");
     expect(chat).toContain("normalizeOpenAIImageSize(");
     expect(chat).toContain("normalizeOpenAIImageQuality(");
-    expect(chat).toContain("value={headerCurrentSize}");
-    expect(chat).toContain("value={headerCurrentQuality}");
+    expect(chat).toContain("size={headerCurrentSize}");
+    expect(chat).toContain("quality={headerCurrentQuality}");
     expect(chat).toContain('styles["chat-input-panel-inner-home-image"]');
     expect(chat).toContain("Locale.Chat.ModelMenu.ImageOptions");
     expect(chat).toContain("getImageComposerSummary(");
@@ -1701,12 +1703,8 @@ describe("Gemini visual migration shell", () => {
     expect(chat).toContain(
       "ariaLabel={Locale.Chat.ModelMenu.ReasoningOptions}",
     );
-    expect(chat).toContain(
-      "ariaLabel={Locale.Chat.ModelMenu.ImageSizeOptions}",
-    );
-    expect(chat).toContain(
-      "ariaLabel={Locale.Chat.ModelMenu.ImageQualityOptions}",
-    );
+    expect(chat).toContain("onSize={selectHeaderImageSize}");
+    expect(chat).toContain("onQuality={selectHeaderImageQuality}");
     expect(chat).toContain("<ReasoningEffortRail");
     expect(chat).toContain('id="chat-mobile-reasoning-options"');
     expect(chat).toContain("efforts={visibleHeaderReasoningEfforts}");
@@ -1730,8 +1728,8 @@ describe("Gemini visual migration shell", () => {
     expect(reasoningRailStyles).toMatch(
       /@media \(prefers-contrast: more\)[\s\S]*--reasoning-rail-stop:\s*var\(--black\);/,
     );
-    expect(chat).toContain('id="chat-image-size-options"');
-    expect(chat).toContain('id="chat-image-quality-options"');
+    expect(imageControls).toContain('id="chat-image-size-options');
+    expect(imageControls).toContain('id="chat-image-quality-options');
     expect(chat).not.toContain("isImageSizeSectionExpanded");
     expect(chat).not.toContain("isImageQualitySectionExpanded");
     expect(chat).not.toContain('id="chat-mobile-image-size-options"');
@@ -1948,7 +1946,7 @@ describe("Gemini visual migration shell", () => {
       /const onInputKeyDown = \(e: React\.KeyboardEvent<HTMLTextAreaElement>\) => \{[\s\S]*if \(promptHints\.length > 0 && e\.key === "Enter"\) \{[\s\S]*e\.preventDefault\(\);[\s\S]*return;[\s\S]*\}[\s\S]*if \(shouldSubmit\(e\) && promptHints\.length === 0\)/,
     );
     expect(chat).toMatch(
-      /const promptContent = prompt\.content\.trimEnd\(\);[\s\S]*const matchedChatCommand = chatCommands\.match\(promptContent\);[\s\S]*setUserInput\(promptContent\);/,
+      /const onPromptSelect = \(prompt: RenderPrompt\) => \{[\s\S]*deliverPrompt\(prompt, \(text\) =>\s*setUserInput\(\(prev\) =>/,
     );
     expect(chat).toMatch(
       /const closePromptHints = useCallback\(\s*\(options\?: PromptHintsCloseOptions\) => \{[\s\S]*setPromptHints\(\[\]\);[\s\S]*if \(options\?\.restoreFocus\) \{[\s\S]*inputRef\.current\?\.focus\(\);[\s\S]*\}[\s\S]*\},\s*\[\]\s*\);/,
@@ -2047,7 +2045,7 @@ describe("Gemini visual migration shell", () => {
       /onFocus=\{\(\) => \{\s*setIsChatInputFocused\(true\);\s*\}\}/,
     );
     expect(chat).toMatch(
-      /className=\{styles\["chat-input"\]\}[\s\S]*aria-label=\{\s*isCompactScreen\s*\?\s*Locale\.Chat\.MobileInput\s*:\s*Locale\.Chat\.Input\(submitKey\)\s*\}/,
+      /className=\{styles\["chat-input"\]\}[\s\S]*aria-label=\{\s*isImageMode[\s\S]{1,240}isCompactScreen\s*\?\s*Locale\.Chat\.MobileInput\s*:\s*Locale\.Chat\.Input\(submitKey\)\s*\}/,
     );
     expect(chat).toMatch(
       /const composerSubmitState = getComposerSubmitState\(\{[\s\S]*hasContent:\s*hasSubmittableComposerContent,[\s\S]*streamingMessageIds,[\s\S]*\}\);/,
@@ -2203,7 +2201,7 @@ describe("Gemini visual migration shell", () => {
       /className=\{styles\["chat-reading-surface"\]\}[\s\S]*ref=\{readingSurfaceRef\}[\s\S]*role="list"[\s\S]*aria-label=\{Locale\.Chat\.Accessibility\.MessageList\}/,
     );
     expect(chat).toMatch(
-      /className=\{styles\["chat-reading-surface"\]\}[\s\S]*role="list"[\s\S]*aria-label=\{Locale\.Chat\.Accessibility\.MessageList\}[\s\S]*aria-live="polite"[\s\S]*aria-relevant="additions text"[\s\S]*aria-atomic="false"/,
+      /className=\{styles\["chat-reading-surface"\]\}[\s\S]*role="list"[\s\S]*aria-label=\{Locale\.Chat\.Accessibility\.MessageList\}[\s\S]*aria-live="off"[\s\S]*aria-relevant="additions"[\s\S]*aria-atomic="false"/,
     );
     expect(chat).toContain('styles["chat-message-row"]');
     expect(chat).toContain('styles["chat-message-row-user"]');
@@ -3479,7 +3477,7 @@ describe("Gemini visual migration shell", () => {
       /\.chat-mobile-model-menu\.chat-desktop-model-menu-composer\s*\{[\s\S]*?max-height:\s*min\(\s*var\(--chat-composer-popover-max-height,\s*500px\),\s*56dvh,\s*500px\s*\);/,
     );
     expect(chatStyles).toMatch(
-      /\.chat-home-mode-indicator\s*\{[\s\S]*transition:\s*transform 0\.28s cubic-bezier\(0\.22, 1, 0\.36, 1\);/,
+      /\.chat-home-mode-indicator\s*\{[\s\S]*transition:\s*transform 0\.18s cubic-bezier\(0\.22, 1, 0\.36, 1\);/,
     );
     expect(chatStyles).toMatch(
       /\.chat-home-mode-tabs\[data-active-mode="image"\][\s\S]*\.chat-home-mode-indicator\s*\{[\s\S]*transform:\s*translateX\(100%\);/,
@@ -4124,13 +4122,13 @@ describe("Gemini visual migration shell", () => {
     expect(homeReducedMotionBlock).toMatch(
       /\.narrow-sidebar \.chat-item-narrow/,
     );
-    expect(cnLocale).toContain('EmptyTitle: "你好！想聊点什么？"');
+    expect(cnLocale).toContain('EmptyTitle: "今天想完成什么？"');
     expect(cnLocale).not.toContain("EmptySuggestions:");
     expect(cnLocale).toContain("PrimarySection:");
     expect(cnLocale).toContain("ContentSection:");
     expect(cnLocale).toContain("LocalContent:");
     expect(enLocale).toContain(
-      'EmptyTitle: "Hello! What would you like to discuss?"',
+      'EmptyTitle: "What would you like to do today?"',
     );
     expect(enLocale).not.toContain("EmptySuggestions:");
     expect(enLocale).toContain("PrimarySection:");
@@ -4651,7 +4649,7 @@ describe("Gemini visual migration shell", () => {
       /props\.imageSlotsFull && props\.fileSlotsFull\s*\?\s*Locale\.Chat\.ChatToolMenu\.Full\s*:\s*Locale\.Chat\.ChatToolMenu\.Capacity/,
     );
     expect(chat).toMatch(
-      /text=\{Locale\.Chat\.ChatToolMenu\.UploadImage\}[\s\S]*ariaDescribedBy="chat-image-upload-state"[\s\S]*disabled=\{imageUploadDisabled\}/,
+      /text=\{\s*isOpenAIImageGeneration[\s\S]*Locale\.Chat\.ChatToolMenu\.UploadImage\s*\}[\s\S]*ariaDescribedBy="chat-image-upload-state"[\s\S]*disabled=\{imageUploadDisabled\}/,
     );
     expect(chat).toMatch(
       /text=\{Locale\.Chat\.ChatToolMenu\.UploadFile\}[\s\S]*ariaDescribedBy="chat-file-upload-state"[\s\S]*disabled=\{fileUploadDisabled\}/,
@@ -6288,7 +6286,7 @@ describe("Gemini visual migration shell", () => {
       /function deleteAttachedFile\(index: number\) \{[\s\S]*setAttachedFiles\(\(currentFiles\) =>[\s\S]*removeAttachmentAtIndex\(currentFiles,\s*index\)[\s\S]*\);[\s\S]*focusComposerAttachmentAfterRemoval\(attachImages\.length \+ index\);[\s\S]*\}/,
     );
     expect(chat).toMatch(
-      /key=\{getAttachmentRenderKey\("image",\s*image,\s*index\)\}/,
+      /attachmentKeys = useMemo\([\s\S]*getAttachmentRenderKey\("image",\s*image,\s*index\)[\s\S]*key=\{attachmentKeys\[index\]\}/,
     );
     expect(chat).toMatch(
       /key=\{getAttachmentRenderKey\("file",\s*file,\s*index\)\}/,
@@ -7637,7 +7635,7 @@ describe("Gemini visual migration shell", () => {
       /chatStore\.updateTargetSession\(\s*session,\s*\(session\) =>\s*setContextBoundary\(session, false\),?\s*\)/,
     );
     expect(chat).toMatch(
-      /text=\{Locale\.Chat\.InputActions\.Clear\}[\s\S]*setContextBoundary\(\s*session,\s*session\.clearContextIndex !== session\.messages\.length,\s*\);[\s\S]*requestAnimationFrame\(\(\) => props\.scrollToBottom\(\)\);[\s\S]*completeMobileAction\(\);/,
+      /text=\{\s*session\.clearContextIndex === session\.messages\.length[\s\S]*setContextBoundary\(\s*session,\s*session\.clearContextIndex !== session\.messages\.length,\s*\);[\s\S]*requestAnimationFrame\(\(\) => props\.scrollToBottom\(\)\);[\s\S]*completeMobileAction\(\);/,
     );
     expect(chat).toMatch(
       /const clearContextScrollKeyRef = useRef<string \| null>\(null\);/,
@@ -13862,7 +13860,7 @@ describe("Gemini visual migration shell", () => {
     expect(authPage).toContain("navigate(Path.Chat)");
     expect(authPage).toContain("showToast(");
     expect(authPage).toContain(
-      'accessStore.accessCodeError === "rate_limited"',
+      'useAccessStore.getState().accessCodeError === "rate_limited"',
     );
     expect(authPage).toContain(
       "accessStore.setAccessCode(e.currentTarget.value)",
@@ -14164,7 +14162,7 @@ describe("Gemini visual migration shell", () => {
     expect(maskPage).toContain('styles["mask-actions"]');
     expect(maskPage).toContain('className="window-header-sub-title"');
     expect(maskPage).not.toContain("window-header-submai-title");
-    expect(maskPage).toContain("aria={Locale.UI.Export}");
+    expect(maskPage).toContain("aria={Locale.Mask.Page.ExportMine}");
     expect(maskPage).toContain("aria={Locale.UI.Import}");
     expect(maskPage).toContain("aria={Locale.UI.Close}");
     expect(maskPage).toContain("maskStore.setLanguage(undefined)");
@@ -14203,7 +14201,7 @@ describe("Gemini visual migration shell", () => {
     expect(pluginPage).toContain('styles["mask-actions"]');
     expect(pluginPage).toContain('className="window-header-sub-title"');
     expect(pluginPage).not.toContain("window-header-submai-title");
-    expect(pluginPage).toContain("pluginStore.create()");
+    expect(pluginPage).toContain("pluginStore.create(plugin)");
     expect(pluginPage).toContain("setEditingPluginId(createdPlugin.id)");
     expect(pluginPage).toContain("setEditingPluginId(m.id)");
     expect(pluginPage).toContain(
@@ -16287,9 +16285,7 @@ describe("Gemini visual migration shell", () => {
     expect(maskRootBlock).toMatch(
       /--update-announcement-confirm-active-shadow-color:\s*color-mix\(in srgb,\s*var\(--primary\) 18%,\s*transparent\);/,
     );
-    expect(maskRootBlock).toMatch(
-      /animation:\s*fade-in 0\.18s ease-out both;/,
-    );
+    expect(maskRootBlock).toMatch(/animation:\s*fade-in 0\.18s ease-out both;/);
     expect(maskRootBlock).toMatch(/--update-announcement-panel-radius:\s*8px;/);
     expect(maskRootBlock).toMatch(
       /--update-announcement-mobile-panel-radius:\s*8px;/,
@@ -16784,7 +16780,7 @@ describe("Gemini visual migration shell", () => {
       /const isComposerReadOnly =\s*markdownStressQaEnabled && !markdownStressQaInteractiveInputEnabled;/,
     );
     expect(chat).toMatch(
-      /const doSubmit = \(userInput: string\) => \{\s*const submitState = getComposerSubmitState\(\{[\s\S]*readOnly:\s*isComposerReadOnly,[\s\S]*streamingMessageIds,[\s\S]*\}\);\s*if \(submitState !== "send"\) \{\s*return;\s*\}/,
+      /const doSubmit = \(userInput: string, review = false\) => \{\s*const submitState = getComposerSubmitState\(\{[\s\S]*readOnly:\s*isComposerReadOnly,[\s\S]*streamingMessageIds,[\s\S]*\}\);\s*if \(submitState !== "send"\) \{\s*return;\s*\}/,
     );
     expect(chat).toMatch(
       /aria-readonly=\{\s*isComposerReadOnly\s*\? true\s*: undefined\s*\}/,
@@ -17119,10 +17115,10 @@ describe("Gemini visual migration shell", () => {
     expect(errorBoundary).not.toContain("GithubIcon");
     expect(errorActionsBlock).toMatch(/justify-content:\s*flex-end;/);
     expect(errorBoundary).toMatch(
-      /<IconButton[\s\S]*icon=\{<ResetIcon \/>\}[\s\S]*text="Clear All Data"[\s\S]*showConfirm\(Locale\.Settings\.Danger\.Reset\.Confirm\)[\s\S]*this\.clearAndSaveData\(\);/,
+      /<IconButton[\s\S]*icon=\{<ResetIcon \/>\}[\s\S]*text=\{Locale\.Settings\.Danger\.Clear\.Title\}[\s\S]*void this\.clearAndSaveData\(\)/,
     );
     expect(errorBoundary).toMatch(
-      /clearAndSaveData\(\) \{[\s\S]*useSyncStore\.getState\(\)\.export\(\);[\s\S]*useChatStore\.getState\(\)\.clearAllData\(\);[\s\S]*\}/,
+      /async clearAndSaveData\(\) \{[\s\S]*await useSyncStore\.getState\(\)\.export\(\);[\s\S]*complete &&[\s\S]*await showConfirm\(Locale\.Settings\.Sync\.ClearAfterExport\)[\s\S]*await useChatStore\.getState\(\)\.clearAllData\(\);[\s\S]*\}/,
     );
 
     for (const tokenMap of [
@@ -19190,7 +19186,7 @@ describe("Gemini visual migration shell", () => {
       1,
     );
     expect(chat).toMatch(
-      /\{!isUser && \(\s*<div className=\{styles\["chat-message-edit"\]\}>/,
+      /\{!isUser && !imageActions && \(\s*<div className=\{styles\["chat-message-edit"\]\}>/,
     );
     expect(chat).not.toMatch(
       /\{isUser \? \(\s*<div className=\{styles\["chat-message-avatar"\]\}>[\s\S]*styles\["chat-message-edit"\]/,
@@ -19816,7 +19812,7 @@ describe("Gemini visual migration shell", () => {
       /openShortcutKeyModal\(\s*document\.activeElement instanceof HTMLElement[\s\S]*\);/,
     );
     expect(chat).toContain("openShortcutKeyModal: () => void;");
-    expect(chatActionsViewBlock).not.toContain(
+    expect(chatActionsViewBlock).toContain(
       "text={Locale.Chat.ShortcutKey.Title}",
     );
     expect(chat).toMatch(
@@ -22845,10 +22841,10 @@ describe("Gemini visual migration shell", () => {
     expect(editPromptModal).toContain("readOnly={!prompt.isUser}");
     expect(editPromptModal).toContain("promptStore.updatePrompt");
     expect(editPromptModal).toMatch(
-      /promptStore\.updatePrompt\([\s\S]*\(prompt\) => \(prompt\.title = e\.currentTarget\.value\)/,
+      /promptStore\.setDraft\(props\.id, \{\s*title: e\.currentTarget\.value/,
     );
     expect(editPromptModal).toMatch(
-      /promptStore\.updatePrompt\([\s\S]*\(prompt\) => \(prompt\.content = e\.currentTarget\.value\)/,
+      /promptStore\.setDraft\(props\.id, \{\s*title,\s*content: e\.currentTarget\.value/,
     );
 
     expect(editPromptModalRootBlock).toMatch(

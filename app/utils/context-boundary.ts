@@ -1,3 +1,5 @@
+import { ChatControllerPool } from "../client/controller";
+import { isOpenAIImageGenerationModel } from "./openai-image";
 import type { ChatSession } from "../store/chat";
 
 export function invalidateHistorySummary(session: ChatSession) {
@@ -9,11 +11,16 @@ export function invalidateHistorySummary(session: ChatSession) {
 // Restoring is an explicit operation even though JSON omits the empty index.
 // A message timestamp cannot distinguish it from a later ordinary reply.
 export function setContextBoundary(session: ChatSession, clear: boolean) {
+  for (const m of session.messages) {
+    if (m.streaming && isOpenAIImageGenerationModel(m.model))
+      ChatControllerPool.stop(session.id, m.id);
+  }
   session.contextBoundaryVersion = Math.max(
     Date.now(),
     (session.contextBoundaryVersion ?? 0) + 1,
   );
   session.clearContextIndex = clear ? session.messages.length : undefined;
+  session.imageCreation = undefined;
   if (!clear) session.deletedClearedMessageIds = undefined;
   invalidateHistorySummary(session);
 }
@@ -31,6 +38,9 @@ export function removeChatMessage(session: ChatSession, id: string) {
     session.clearContextIndex--;
   }
   if (index < session.lastSummarizeIndex) invalidateHistorySummary(session);
+  if (session.imageCreation?.activeVersionId === id) {
+    session.imageCreation = { taskId: session.imageCreation.taskId };
+  }
   session.messages = session.messages.filter((message) => message.id !== id);
 }
 

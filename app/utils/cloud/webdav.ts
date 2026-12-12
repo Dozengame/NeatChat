@@ -1,5 +1,6 @@
 import { STORAGE_KEY } from "@/app/constant";
 import type { SyncStore } from "@/app/store/sync";
+import { requestBackup } from "./request";
 
 export type WebDAVConfig = SyncStore["webdav"];
 export type WebDavClient = ReturnType<typeof createWebDavClient>;
@@ -14,49 +15,47 @@ export function createWebDavClient(store: SyncStore) {
   return {
     async check() {
       try {
-        const res = await fetch(this.path(folder, proxyUrl, "MKCOL"), {
-          method: "GET",
+        // MKCOL returns 405 when the target collection already exists.
+        return await requestBackup(
+          this.path(folder, proxyUrl, "MKCOL"),
+          { method: "GET", headers: this.headers() },
+          (res) => [200, 201, 405].includes(res.status),
+        );
+      } catch {
+        return false;
+      }
+    },
+
+    async get(_key: string) {
+      return requestBackup(
+        this.path(fileName, proxyUrl),
+        { method: "GET", headers: this.headers() },
+        async (res) => {
+          if (res.status === 404) return "";
+          if (res.status !== 200) {
+            throw new Error(`WebDAV read failed (${res.status})`);
+          }
+          const content = await res.text();
+          if (!content.trim()) throw new Error("Empty WebDAV backup");
+          return content;
+        },
+      );
+    },
+
+    async set(_key: string, value: string) {
+      return requestBackup(
+        this.path(fileName, proxyUrl),
+        {
+          method: "PUT",
           headers: this.headers(),
-        });
-        const success = [201, 200, 404, 405, 301, 302, 307, 308].includes(
-          res.status,
-        );
-        console.log(
-          `[WebDav] check ${success ? "success" : "failed"}, ${res.status} ${
-            res.statusText
-          }`,
-        );
-        return success;
-      } catch (e) {
-        console.error("[WebDav] failed to check", e);
-      }
-
-      return false;
-    },
-
-    async get(key: string) {
-      const res = await fetch(this.path(fileName, proxyUrl), {
-        method: "GET",
-        headers: this.headers(),
-      });
-
-      console.log("[WebDav] get key = ", key, res.status, res.statusText);
-
-      if (404 == res.status) {
-        return "";
-      }
-
-      return await res.text();
-    },
-
-    async set(key: string, value: string) {
-      const res = await fetch(this.path(fileName, proxyUrl), {
-        method: "PUT",
-        headers: this.headers(),
-        body: value,
-      });
-
-      console.log("[WebDav] set key = ", key, res.status, res.statusText);
+          body: value,
+        },
+        (res) => {
+          if (![200, 201, 204].includes(res.status)) {
+            throw new Error(`WebDAV write failed (${res.status})`);
+          }
+        },
+      );
     },
 
     headers() {
@@ -85,7 +84,11 @@ export function createWebDavClient(store: SyncStore) {
         proxyMethod && u.searchParams.append("proxy_method", proxyMethod);
         url = u.toString();
       } catch (e) {
-        url = pathPrefix + path + "?endpoint=" + config.endpoint;
+        url =
+          pathPrefix +
+          path +
+          "?endpoint=" +
+          encodeURIComponent(config.endpoint);
         if (proxyMethod) {
           url += "&proxy_method=" + proxyMethod;
         }

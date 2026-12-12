@@ -1,3 +1,22 @@
+import {
+  ImageCreationControls,
+  ImageOptions,
+  ImageResultActions,
+} from "./image-creation-controls";
+import {
+  activeImage,
+  getCreationImages,
+  imageCopy as t,
+  imageParameters,
+  type ImageTurnOptions,
+} from "../utils/image-creation";
+import {
+  deliverPrompt,
+  PromptLibraryActions,
+  PromptRecommendations,
+} from "./prompt-library-actions";
+import workspace from "./image-creation-controls.module.scss";
+import { ATTACHMENT_WIRE_HEADER_PATTERN } from "../utils/attachment-wire";
 import { useDebouncedCallback } from "use-debounce";
 import Image from "next/image";
 import React, {
@@ -60,11 +79,12 @@ import HeadphoneIcon from "../icons/headphone.svg";
 import {
   ChatMessage,
   useChatStore,
+  releaseRemovedImages,
   BOT_HELLO,
   createMessage,
   DEFAULT_TOPIC,
-  hasClosedResponsesFunctionTrace,
 } from "../store/chat";
+import { isToolRetryBlocked } from "../utils/rolling-history";
 import { useAccessStore } from "../store/access";
 import { SubmitKey, Theme, useAppConfig, ModelType } from "../store/config";
 import { usePluginStore } from "../store/plugin";
@@ -163,8 +183,11 @@ import {
   DALLE3_IMAGE_STYLES,
   getOpenAIImageGenerationOptions,
   isDalle3,
+  isGptImageFlare,
+  isGptImageGenerationModel,
   isOpenAIImageGenerationModelConfig,
   normalizeOpenAIImageQuality,
+  normalizeOpenAIImageRequestParameters,
   normalizeOpenAIImageSize,
 } from "../utils/openai-image";
 
@@ -212,10 +235,7 @@ import {
   toComposerPopoverCssVariables,
 } from "../utils/composer-model-menu-placement";
 
-import {
-  DiscreteOptionRail,
-  ReasoningEffortRail,
-} from "./reasoning-effort-rail";
+import { ReasoningEffortRail } from "./reasoning-effort-rail";
 import {
   MessageImageGallery,
   MessageImagePreview,
@@ -236,6 +256,7 @@ import {
 import { getComposerSubmitState } from "../utils/composer-submit";
 import {
   setContextBoundary,
+  invalidateHistorySummary,
   removeChatMessage,
 } from "../utils/context-boundary";
 
@@ -332,7 +353,10 @@ async function loadChatQaFixture(
     }
   }
 }
-const stopAll = () => ChatControllerPool.stopAll();
+const attachmentDrafts = new Map<
+  string,
+  { images: string[]; files: FileInfo[] }
+>();
 type ChatActionModalKey = "model" | "plugin" | "size" | "quality" | "style";
 type ChatActionModals = Record<ChatActionModalKey, boolean>;
 const closedChatActionModals: ChatActionModals = {
@@ -947,7 +971,10 @@ function ComposerPromptLibrary(props: {
   const promptStore = usePromptStore();
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ComposerPromptFilter>("all");
+  const [shown, setShown] = useState(30);
   const prompts = filterComposerPrompts(promptStore.search(query), filter);
+  const insert = (text: string) =>
+    props.onPromptSelect({ title: "", content: text, id: "", createdAt: 0 });
   const filters: Array<{
     value: ComposerPromptFilter;
     label: string;
@@ -1016,19 +1043,32 @@ function ComposerPromptLibrary(props: {
             {Locale.Chat.ChatToolMenu.PromptLibraryEmpty}
           </p>
         )}
-        {prompts.map((prompt) => (
+        {!query && filter === "all" && (
+          <PromptRecommendations onInsert={insert} />
+        )}
+        {prompts.slice(0, shown).map((prompt) => (
           <div key={prompt.id} role="listitem">
             <button
               type="button"
               className={styles["chat-prompt-library-item"]}
               data-chat-action-menu-control="true"
-              onClick={() => props.onPromptSelect(prompt)}
+              onClick={() => deliverPrompt(prompt, insert)}
             >
               <strong>{prompt.title}</strong>
               <small>{prompt.content}</small>
             </button>
+            <PromptLibraryActions prompt={prompt} onInsert={insert} />
           </div>
         ))}
+        {prompts.length > shown && (
+          <button
+            type="button"
+            data-chat-action-menu-control="true"
+            onClick={() => setShown((n) => n + 30)}
+          >
+            {t("显示更多", "Show more")}
+          </button>
+        )}
       </div>
     </div>
   );
@@ -1071,8 +1111,10 @@ function useChatActionsView(props: ChatActionsProps) {
     config.update((config) => (config.theme = nextTheme));
   }
 
-  // stop all responses
-  const couldStop = ChatControllerPool.hasPending();
+  const pending = session.messages.filter(
+    (m) => m.streaming && ChatControllerPool.isActive(session.id, m.id),
+  );
+  const couldStop = pending.length > 0;
 
   // switch model
   const currentModel = session.mask.modelConfig.model;
@@ -1151,6 +1193,8 @@ function useChatActionsView(props: ChatActionsProps) {
     }
   };
   const hasSessionActions =
+    config.enableThemeChange ||
+    config.enableShortcuts ||
     couldStop ||
     !props.hitBottom ||
     (config.enableClearContext && hasClearableContext);
@@ -1164,7 +1208,9 @@ function useChatActionsView(props: ChatActionsProps) {
     );
   }
 
-  const imageUploadUnavailable = !isVisionModel(currentModel);
+  const imageUploadUnavailable =
+    !isVisionModel(currentModel) ||
+    (isOpenAIImageGeneration && !isGptImageGenerationModel(currentModel));
   const imageUploadDisabled =
     props.uploading || props.imageSlotsFull || imageUploadUnavailable;
   const fileUploadDisabled = props.uploading || props.fileSlotsFull;
@@ -1228,7 +1274,11 @@ function useChatActionsView(props: ChatActionsProps) {
               props.uploadImages();
               completeMobileAction();
             }}
-            text={Locale.Chat.ChatToolMenu.UploadImage}
+            text={
+              isOpenAIImageGeneration
+                ? t("添加参考图", "Add reference")
+                : Locale.Chat.ChatToolMenu.UploadImage
+            }
             description={Locale.Chat.ChatToolMenu.UploadImageDescription}
             icon={props.uploading ? <LoadingButtonIcon /> : <ImageIcon />}
             ariaDescribedBy="chat-image-upload-state"
@@ -1288,7 +1338,11 @@ function useChatActionsView(props: ChatActionsProps) {
             </div>
             {couldStop && (
               <ChatAction
-                onClick={stopAll}
+                onClick={() =>
+                  pending.forEach((m) =>
+                    ChatControllerPool.stop(session.id, m.id),
+                  )
+                }
                 text={Locale.Chat.InputActions.Stop}
                 icon={<StopIcon />}
               />
@@ -1311,7 +1365,17 @@ function useChatActionsView(props: ChatActionsProps) {
               />
             )}
 
-            {false && config.enableThemeChange && (
+            {config.enableShortcuts && (
+              <ChatAction
+                onClick={() => {
+                  props.onActionComplete?.();
+                  props.openShortcutKeyModal();
+                }}
+                text={Locale.Chat.ShortcutKey.Title}
+                icon={<SettingsIcon />}
+              />
+            )}
+            {config.enableThemeChange && (
               <ChatAction
                 onClick={nextTheme}
                 text={Locale.Chat.InputActions.Theme[theme]}
@@ -1331,7 +1395,11 @@ function useChatActionsView(props: ChatActionsProps) {
 
             {config.enableClearContext && hasClearableContext && (
               <ChatAction
-                text={Locale.Chat.InputActions.Clear}
+                text={
+                  session.clearContextIndex === session.messages.length
+                    ? t("恢复之前的上下文", "Restore context")
+                    : t("从这里重新开始", "Start fresh here")
+                }
                 icon={<BreakIcon />}
                 onClick={() => {
                   chatStore.updateTargetSession(session, (session) => {
@@ -1681,7 +1749,13 @@ function ChatInputReasoningAction() {
 export function EditMessageModal(props: { onClose: () => void }) {
   const chatStore = useChatStore();
   const session = chatStore.currentSession();
-  const [messages, setMessages] = useState(() => session.messages.slice());
+  const [topic, setTopic] = useState(session.topic);
+  const [snapshot] = useState(() => session.messages);
+  const [initialBoundary] = useState(session.contextBoundaryVersion);
+  const originalBoundary = session.clearContextIndex ?? 0;
+  const [messages, setMessages] = useState(() =>
+    session.messages.slice(originalBoundary).map((m) => ({ ...m })),
+  );
 
   return (
     <div className="modal-mask">
@@ -1703,10 +1777,32 @@ export function EditMessageModal(props: { onClose: () => void }) {
             icon={<ConfirmIcon />}
             key="ok"
             onClick={() => {
-              chatStore.updateTargetSession(
-                session,
-                (session) => (session.messages = messages),
-              );
+              if (
+                initialBoundary !== session.contextBoundaryVersion ||
+                snapshot !== session.messages ||
+                snapshot.some((m) => m.streaming)
+              ) {
+                showToast(
+                  t(
+                    "会话已更新，请重新打开编辑。",
+                    "Conversation changed. Reopen the editor.",
+                  ),
+                );
+                return;
+              }
+              chatStore.updateTargetSession(session, (s) => {
+                s.topic = topic.trim() || session.topic;
+                const retainedIds = new Set(messages.map((m) => m.id));
+                releaseRemovedImages(
+                  s.messages
+                    .slice(originalBoundary)
+                    .filter((m) => !retainedIds.has(m.id)),
+                );
+                s.messages = s.messages
+                  .slice(0, originalBoundary)
+                  .concat(messages);
+                invalidateHistorySummary(s);
+              });
               props.onClose();
             }}
           />,
@@ -1720,13 +1816,8 @@ export function EditMessageModal(props: { onClose: () => void }) {
             <input
               type="text"
               aria-label={Locale.Chat.EditMessage.Topic.Title}
-              value={session.topic}
-              onChange={(e) =>
-                chatStore.updateTargetSession(
-                  session,
-                  (session) => (session.topic = e.currentTarget.value),
-                )
-              }
+              value={topic}
+              onChange={(e) => setTopic(e.currentTarget.value)}
             ></input>
           </ListItem>
         </List>
@@ -1856,13 +1947,11 @@ function useChatInnerView() {
       tailStreaming: tailMessage?.streaming ?? false,
       messageProjectionRevision: state.messageProjectionRevision,
       currentSessionIndex: state.currentSessionIndex,
-      lastInput: state.lastInput,
       updateTargetSession: state.updateTargetSession,
       newSession: state.newSession,
       nextSession: state.nextSession,
       forkSession: state.forkSession,
       deleteSession: state.deleteSession,
-      setLastInput: state.setLastInput,
       onUserInput: state.onUserInput,
       summarizeSession: state.summarizeSession,
     };
@@ -2053,9 +2142,68 @@ function useChatInnerView() {
         : undefined,
     [chatQaFixture, location.search, markdownStressQaEnabled],
   );
-  const [attachImages, setAttachImages] = useState<string[]>([]);
+  const [attachImages, setAttachImages] = useState<string[]>(
+    () => attachmentDrafts.get(session.id)?.images ?? [],
+  );
+  const [markup, setMarkup] = useState<{ baseId: string; overlay: string }>();
+  const [marking, setMarking] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [modelQuery, setModelQuery] = useState("");
+  const versions = useMemo(
+    () =>
+      getCreationImages({
+        messages: session.messages,
+        clearContextIndex: session.clearContextIndex,
+      }),
+    [session.messages, session.clearContextIndex],
+  );
+  const baseImage = activeImage(session, versions);
+  const currentMarkup =
+    markup?.baseId === baseImage?.id ? markup?.overlay : undefined;
+  const isImageMode = isOpenAIImageGenerationModelConfig(
+    session.mask.modelConfig,
+  );
+  const canEditImage =
+    isImageMode && isGptImageGenerationModel(session.mask.modelConfig.model);
+  const historyOff = session.mask.modelConfig.historyMessageCount === 0;
+  const lastQuestion = session.messages.at(-1);
+  const pendingClarification =
+    isImageMode &&
+    !historyOff &&
+    lastQuestion?.imageIssue === "clarify" &&
+    lastQuestion.imageVersion &&
+    (session.clearContextIndex ?? 0) < session.messages.length &&
+    (!session.imageCreation ||
+      lastQuestion.imageVersion.taskId === session.imageCreation.taskId) &&
+    lastQuestion.imageVersion.parentVersionId === baseImage?.id
+      ? lastQuestion
+      : undefined;
+  const attachmentKeys = useMemo(
+    () =>
+      attachImages.map((image, index) =>
+        getAttachmentRenderKey("image", image, index),
+      ),
+    [attachImages],
+  );
   const [uploading, setUploading] = useState(false);
-  const [attachedFiles, setAttachedFiles] = useState<FileInfo[]>([]);
+  const [attachedFiles, setAttachedFiles] = useState<FileInfo[]>(
+    () => attachmentDrafts.get(session.id)?.files ?? [],
+  );
+  useEffect(() => {
+    if (composerQaScenario || markdownStressQaEnabled) return;
+    if (attachImages.length || attachedFiles.length)
+      attachmentDrafts.set(session.id, {
+        images: attachImages,
+        files: attachedFiles,
+      });
+    else attachmentDrafts.delete(session.id);
+  }, [
+    session.id,
+    attachImages,
+    attachedFiles,
+    composerQaScenario,
+    markdownStressQaEnabled,
+  ]);
   const [composerLiveStatus, setComposerLiveStatus] = useState({
     id: 0,
     message: "",
@@ -2205,6 +2353,20 @@ function useChatInnerView() {
     .filter((message) => message.streaming)
     .filter((message) => ChatControllerPool.isActive(session.id, message.id))
     .map((message) => message.id);
+  const wasResponding = useRef(false);
+  useEffect(() => {
+    const busy = streamingMessageIds.length > 0;
+    if (busy === wasResponding.current) return;
+    wasResponding.current = busy;
+    const last = session.messages.at(-1);
+    announceComposerStatus(
+      busy
+        ? t("正在处理", "Working")
+        : last?.isError
+        ? t("本轮需要处理，请查看消息。", "Check the last response.")
+        : t("处理结束", "Finished"),
+    );
+  }, [streamingMessageIds.length, session.messages, announceComposerStatus]);
   const hasActiveInputContent =
     userInput.trim().length > 0 ||
     hasComposerAttachments ||
@@ -2255,63 +2417,19 @@ function useChatInnerView() {
         setContextBoundary(session, true),
       ),
     fork: () => chatStore.forkSession(),
-    del: () => chatStore.deleteSession(chatStore.currentSessionIndex),
+    del: async () => {
+      if (await showConfirm(Locale.Home.DeleteChat)) {
+        const store = useChatStore.getState();
+        const index = store.sessions.findIndex((s) => s.id === session.id);
+        if (index >= 0) store.deleteSession(index);
+      }
+    },
   });
 
   // only search prompts when user input is short
   const SEARCH_TEXT_LIMIT = 30;
   const onInput = (text: string) => {
-    const MAX_TEXT_LENGTH = 3000; // 最大文本长度
-
-    if (showChatActionMenu && text.trim().length > 0) {
-      setShowChatActionMenu(false);
-    }
-
-    // 修改输入文本处理逻辑
-    if (text.length > MAX_TEXT_LENGTH && userInput.length <= MAX_TEXT_LENGTH) {
-      // 截断过长的文本内容
-      const MAX_FILE_CONTENT_LENGTH = 100000; // 与上传文件相同的最大内容长度
-      const truncatedText =
-        text.length > MAX_FILE_CONTENT_LENGTH
-          ? text.substring(0, MAX_FILE_CONTENT_LENGTH) +
-            `\n\n${Locale.Chat.Attachments.Reader.ContentTruncated(
-              text.length,
-            )}`
-          : text;
-
-      // 将长文本转换为文件附件
-      const inputTextFileName = Locale.Chat.Attachments.InputTextFile(
-        new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-"),
-      );
-      const longTextFile: FileInfo = {
-        name: inputTextFileName,
-        type: "text/plain",
-        size: text.length,
-        content: truncatedText,
-        originalFile: new File([text], inputTextFileName, {
-          type: "text/plain",
-        }),
-      };
-
-      // 添加到文件附件列表
-      setAttachedFiles([...attachedFiles, longTextFile]);
-
-      // 清空输入框
-      setUserInput("");
-
-      // 显示提示
-      showToast(Locale.Chat.Attachments.TextConverted);
-
-      // 如果文本被截断，显示额外提示
-      if (text.length > MAX_FILE_CONTENT_LENGTH) {
-        showToast(
-          Locale.Chat.Attachments.ContentTruncated(MAX_FILE_CONTENT_LENGTH),
-        );
-      }
-
-      return;
-    }
-
+    if (showChatActionMenu && text.trim()) setShowChatActionMenu(false);
     setUserInput(text);
     const n = text.trim().length;
 
@@ -2324,7 +2442,7 @@ function useChatInnerView() {
     }
   };
 
-  const doSubmit = (userInput: string) => {
+  const doSubmit = (userInput: string, review = false) => {
     const submitState = getComposerSubmitState({
       hasContent:
         userInput.trim().length > 0 ||
@@ -2346,33 +2464,25 @@ function useChatInnerView() {
     )
       return;
 
-    // 检查是否有长文本需要转换为文件
-    let finalUserInput = userInput;
-    const filesToSend = [...attachedFiles];
-    const MAX_TEXT_LENGTH = 3000; // 最大文本长度
-
-    if (userInput.length > MAX_TEXT_LENGTH) {
-      // 将长文本转换为文件附件
-      const longTextFileName = Locale.Chat.Attachments.LongTextFile;
-      const longTextFile: FileInfo = {
-        name: longTextFileName,
-        type: "text/plain",
-        size: userInput.length,
-        content: userInput,
-        originalFile: new File([userInput], longTextFileName, {
-          type: "text/plain",
-        }),
-      };
-
-      filesToSend.push(longTextFile);
-
-      // 替换用户输入为提示信息
-      finalUserInput = Locale.Chat.Attachments.LongTextMessage;
-
-      // 显示提示
-      showToast(Locale.Chat.Attachments.TextConverted);
+    if (isImageMode && attachImages.length + Number(!!baseImage) > 3) {
+      showToast(
+        t(
+          "底图和参考图合计最多 3 张，请移除一张或新建图片。",
+          "Use up to three images including the base.",
+        ),
+      );
+      return;
     }
-
+    if (
+      attachImages.length &&
+      (!isVisionModel(session.mask.modelConfig.model) ||
+        (isImageMode && !canEditImage))
+    ) {
+      showToast(Locale.Chat.ChatToolMenu.ImageUploadUnavailable);
+      return;
+    }
+    let finalUserInput = userInput;
+    const filesToSend = attachedFiles;
     // 如果有附加文件，将文件信息添加到用户输入
     if (filesToSend.length > 0) {
       const fileInfosText = filesToSend
@@ -2384,24 +2494,39 @@ function useChatInnerView() {
         : fileInfosText;
     }
 
+    if (
+      attachedFiles.some((f) => f.truncated) &&
+      !window.confirm(
+        t(
+          "部分文件内容未能完整读取。仍要发送已提取的内容吗？",
+          "Some files were only partially read. Send the extracted content?",
+        ),
+      )
+    )
+      return;
     const matchCommand = chatCommands.match(finalUserInput);
-    if (matchCommand.matched) {
+    if (!hasComposerAttachments && matchCommand.matched) {
       setUserInput("");
       setPromptHints([]);
       matchCommand.invoke();
       return;
     }
 
+    if (!hasComposerAttachments && pendingClarification && !review) {
+      onResend(pendingClarification, { additionalRequest: finalUserInput });
+      return;
+    }
     setIsLoading(true);
     chatStore
       .onUserInput(finalUserInput, attachImages, false, {
         openaiSearchInput: userInput,
+        ...(isImageMode ? { image: { review, markup: currentMarkup } } : {}),
       })
       .then(() => setIsLoading(false));
 
     setAttachImages([]);
     setAttachedFiles([]); // 清除附加文件
-    chatStore.setLastInput(finalUserInput);
+    setMarkup(undefined);
     setUserInput("");
     setPromptHints([]);
     if (!isCompactScreen) {
@@ -2414,16 +2539,11 @@ function useChatInnerView() {
     setTimeout(() => {
       setPromptHints([]);
 
-      const promptContent = prompt.content.trimEnd();
-      const matchedChatCommand = chatCommands.match(promptContent);
-      if (matchedChatCommand.matched) {
-        // if user is selecting a chat command, just trigger it
-        matchedChatCommand.invoke();
-        setUserInput("");
-      } else {
-        // or fill the prompt
-        setUserInput(promptContent);
-      }
+      deliverPrompt(prompt, (text) =>
+        setUserInput((prev) =>
+          prev.trim() && prev !== "/" ? prev + "\n" + text : text,
+        ),
+      );
       inputRef.current?.focus();
     }, 30);
   };
@@ -2463,7 +2583,18 @@ function useChatInnerView() {
       userInput.length <= 0 &&
       !(e.metaKey || e.altKey || e.ctrlKey)
     ) {
-      setUserInput(chatStore.lastInput ?? "");
+      const previous = session.messages
+        .slice(session.clearContextIndex ?? 0)
+        .reverse()
+        .find((m) => m.role === "user" && !m.isMcpResponse);
+      if (previous)
+        setUserInput(
+          previous.openaiSearchInput ??
+            getMessageTextContent(previous).split(
+              ATTACHMENT_WIRE_HEADER_PATTERN,
+              1,
+            )[0],
+        );
       e.preventDefault();
       return;
     }
@@ -2490,6 +2621,8 @@ function useChatInnerView() {
   const deleteMessage = (msgId?: string) => {
     chatStore.updateTargetSession(session, (session) => {
       if (!msgId) return;
+      const removed = session.messages.find((m) => m.id === msgId);
+      if (removed) releaseRemovedImages([removed]);
       removeChatMessage(session, msgId);
     });
   };
@@ -2498,68 +2631,89 @@ function useChatInnerView() {
     deleteMessage(msgId);
   };
 
-  const onResend = (message: ChatMessage) => {
-    // when it is resending a message
-    // 1. for a user's message, find the next bot response
-    // 2. for a bot's message, find the last user's input
-    // 3. delete original user input and bot's message
-    // 4. resend the user's input
+  const onResend = (message: ChatMessage, options?: ImageTurnOptions) => {
+    if (
+      isLoading ||
+      streamingMessageIds.length ||
+      !isMounted.current ||
+      session.messages.some((m) => m.streaming)
+    )
+      return;
+    const index = session.messages.findIndex((m) => m.id === message.id);
+    if (index < 0) return;
+    // Only legacy turns without a reply ID may use their immediate neighbour.
+    const userMessage =
+      message.role === "user"
+        ? message
+        : message.replyTo
+        ? session.messages.find((m) => m.id === message.replyTo)
+        : session.messages[index - 1];
+    if (userMessage?.role !== "user") {
+      showToast(
+        t(
+          "原提问已删除，无法重试。",
+          "The original request is no longer available.",
+        ),
+      );
+      return;
+    }
+    const next = session.messages[index + 1];
+    const botMessage =
+      message.role === "assistant"
+        ? message
+        : session.messages.find((m) => m.replyTo === message.id) ??
+          (next?.role === "assistant" && !next.replyTo ? next : undefined);
 
-    const resendingIndex = session.messages.findIndex(
-      (m) => m.id === message.id,
+    const originalIndex = session.messages.findIndex(
+      (m) => m.id === userMessage.id,
     );
-
-    if (resendingIndex < 0 || resendingIndex >= session.messages.length) {
-      console.error("[Chat] failed to find resending message", message);
-      return;
-    }
-
-    let userMessage: ChatMessage | undefined;
-    let botMessage: ChatMessage | undefined;
-
-    if (message.role === "assistant") {
-      // if it is resending a bot's message, find the user input for it
-      botMessage = message;
-      for (let i = resendingIndex; i >= 0; i -= 1) {
-        if (session.messages[i].role === "user") {
-          userMessage = session.messages[i];
-          break;
-        }
-      }
-    } else if (message.role === "user") {
-      // if it is resending a user's input, find the bot's response
-      userMessage = message;
-      for (let i = resendingIndex; i < session.messages.length; i += 1) {
-        if (session.messages[i].role === "assistant") {
-          botMessage = session.messages[i];
-          break;
-        }
-      }
-    }
-
-    if (userMessage === undefined) {
-      console.error("[Chat] failed to resend", message);
-      return;
-    }
-
-    if (botMessage && hasClosedResponsesFunctionTrace(botMessage)) {
+    if (isToolRetryBlocked(session.messages, originalIndex)) {
       showToast(Locale.Chat.Actions.RetryToolTraceBlocked);
       return;
     }
-
-    // delete the original messages
-    deleteMessage(userMessage.id);
-    deleteMessage(botMessage?.id);
-
-    // resend the message
-    setIsLoading(true);
-    const textContent = getMessageTextContent(userMessage);
+    if (
+      originalIndex < (session.clearContextIndex ?? 0) ||
+      userMessage.isMcpResponse
+    ) {
+      showToast(
+        t(
+          "不能重试已清除的上下文或工具结果。",
+          "Cannot retry cleared messages or tool results.",
+        ),
+      );
+      return;
+    }
+    const retry = botMessage?.imageVersion;
+    if (
+      retry &&
+      (headerCurrentModel !== retry.model ||
+        headerCurrentProviderName !== retry.providerName)
+    ) {
+      if (!selectHeaderModel(retry.model + "@" + retry.providerName)) return;
+    }
+    const textContent =
+      retry?.originalPrompt ?? getMessageTextContent(userMessage);
+    if (
+      !retry &&
+      !isImageMode &&
+      botMessage &&
+      getMessageImages(botMessage).length
+    ) {
+      showToast(t("请先切换到图片模式。", "Switch to image mode to retry."));
+      return;
+    }
     const images = getMessageImages(userMessage);
+    setIsLoading(true);
     chatStore
       .onUserInput(textContent, images, false, {
+        retryOf: userMessage.id,
         openaiSearchInput: userMessage.openaiSearchInput ?? textContent,
+        ...(retry ? { image: { retry, ...options } } : {}),
       })
-      .then(() => setIsLoading(false));
+      .finally(() => setIsLoading(false));
+    scrollToBottom();
+    if (options?.additionalRequest && pendingClarification?.id === message.id)
+      setUserInput("");
     // 只在非移动设备上聚焦输入框
     if (!isCompactScreen) {
       inputRef.current?.focus();
@@ -2740,6 +2894,7 @@ function useChatInnerView() {
   }, [measureComposerTextarea]);
   const closeMobileModelSelector = useCallback(() => {
     setShowMobileModelSelector(false);
+    setModelQuery("");
     setExpandedMobileModelSection(null);
   }, []);
   const restoreModelSelectorFocus = useCallback(() => {
@@ -2854,6 +3009,7 @@ function useChatInnerView() {
   );
   const handleModelMenuKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
     if (!showMobileModelSelector) return;
+    if (event.target instanceof HTMLInputElement && event.key !== "Tab") return;
     if (event.key === "Tab") {
       trapModelMenuTab(event);
       return;
@@ -2871,7 +3027,7 @@ function useChatInnerView() {
     if (!showMobileModelSelector) return;
 
     const frame = requestAnimationFrame(() => {
-      if (expandedMobileModelSection) {
+      if (expandedMobileModelSection === "reasoning") {
         modelMenuRef.current
           ?.querySelector<HTMLElement>('[role="slider"]')
           ?.focus({ preventScroll: true });
@@ -2972,27 +3128,6 @@ function useChatInnerView() {
       headerCurrentModel,
       session.mask.modelConfig?.quality,
     ) ?? ("standard" as OpenAIImageQuality);
-  const headerImageSizeLabels = Object.fromEntries(
-    headerImageSizes.map((size) => [size, getImageSizeLabel(size)]),
-  ) as Record<OpenAIImageSize, string>;
-  const headerImageSizeDescriptions = Object.fromEntries(
-    headerImageSizes.map((size) => [
-      size,
-      Locale.Chat.ModelMenu.ImageSizeDescription(size),
-    ]),
-  ) as Record<OpenAIImageSize, string>;
-  const headerImageQualityLabels = Object.fromEntries(
-    headerImageQualitys.map((quality) => [
-      quality,
-      getImageQualityLabel(quality),
-    ]),
-  ) as Record<OpenAIImageQuality, string>;
-  const headerImageQualityDescriptions = Object.fromEntries(
-    headerImageQualitys.map((quality) => [
-      quality,
-      Locale.Chat.ModelMenu.ImageQualityDescription(quality),
-    ]),
-  ) as Record<OpenAIImageQuality, string>;
   const headerImageSizeLocked =
     accessStore.lockedFields?.includes("size") ||
     session.mask.modelConfigMeta?.size?.locked;
@@ -3082,10 +3217,31 @@ function useChatInnerView() {
         showToast(message);
         return false;
       }
+      if (
+        !headerAvailableModels.some(
+          (m) => m.name === model && m.provider?.providerName === providerName,
+        )
+      ) {
+        showToast(Locale.Chat.ModelMenu.Empty);
+        return false;
+      }
       const source = options.source ?? "conversation_override";
       chatStore.updateTargetSession(session, (session) => {
         const { model: oldModel, providerName: oldProvider } =
           session.mask.modelConfig;
+        if (
+          isGptImageGenerationModel(oldModel) &&
+          !session.messages.some((m) => m.streaming)
+        ) {
+          session.imageCreation = {
+            ...session.imageCreation,
+            taskId: session.imageCreation?.taskId ?? session.id,
+            activeVersionId: session.imageCreation
+              ? session.imageCreation.activeVersionId
+              : activeImage(session)?.id,
+            parameters: imageParameters(session.mask.modelConfig),
+          };
+        }
         session.mask.modelConfig.model = model as ModelType;
         session.mask.modelConfig.providerName = providerName as ServiceProvider;
         applyOpenAIResponsesContextOnModelChange(
@@ -3101,6 +3257,20 @@ function useChatInnerView() {
         });
         applyOpenAIResponsesModelConstraints(session.mask.modelConfig);
         applyOpenAIImageGenerationDefaults(session.mask.modelConfig);
+        if (
+          isGptImageGenerationModel(model) &&
+          session.imageCreation?.parameters
+        ) {
+          const previous = session.imageCreation.parameters;
+          const normalized = normalizeOpenAIImageRequestParameters({
+            model,
+            config: previous,
+          });
+          if ("output_format" in normalized) {
+            const { n, ...params } = normalized;
+            Object.assign(session.mask.modelConfig, params);
+          }
+        }
         session.mask.modelConfigMeta = {
           ...(session.mask.modelConfigMeta ?? {}),
           model: createConfigFieldMeta({
@@ -3133,6 +3303,7 @@ function useChatInnerView() {
       closeMobileModelSelector,
       config.serverConfigSnapshot,
       headerModelLocked,
+      headerAvailableModels,
       restoreModelSelectorFocus,
       session,
     ],
@@ -3355,20 +3526,18 @@ function useChatInnerView() {
   }
 
   const presetPromptCount = session.mask.context.length;
+  const noGreeting =
+    isImageMode || session.messages.at(0)?.content === BOT_HELLO.content;
   const context: RenderMessage[] = useMemo(() => {
-    return session.mask.hideContext ? [] : session.mask.context.slice();
-  }, [session.mask.context, session.mask.hideContext]);
-
-  if (
-    context.length === 0 &&
-    session.messages.at(0)?.content !== BOT_HELLO.content
-  ) {
-    const copiedHello = Object.assign({}, BOT_HELLO);
-    if (!accessStore.isAuthorized()) {
-      copiedHello.content = Locale.Error.Unauthorized;
+    const items = session.mask.hideContext ? [] : session.mask.context.slice();
+    if (!items.length && !noGreeting) {
+      const hello = { ...BOT_HELLO };
+      if (!accessStore.isAuthorized())
+        hello.content = Locale.Error.Unauthorized;
+      items.push(hello);
     }
-    context.push(copiedHello);
-  }
+    return items;
+  }, [session.mask.context, session.mask.hideContext, noGreeting, accessStore]);
 
   const previewInput = config.sendPreviewBubble ? userInput : "";
 
@@ -3542,8 +3711,9 @@ function useChatInnerView() {
     : !markdownStressQaEnabled &&
       !imageGalleryQaEnabled &&
       session.messages.length === 0 &&
-      context.length === 1 &&
-      getMessageTextContent(context[0]) === BOT_HELLO.content &&
+      ((isImageMode && context.length === 0) ||
+        (context.length === 1 &&
+          getMessageTextContent(context[0]) === BOT_HELLO.content)) &&
       !isLoading;
   const showEmptyComposer = showEmptyState;
   const showEmptyHero = showEmptyState;
@@ -3817,11 +3987,20 @@ function useChatInnerView() {
         : undefined,
     [config.serverConfigSnapshot],
   );
-  const headerModelsForMenu = showEmptyState
-    ? emptyComposerMode === "image"
-      ? headerImageModels
-      : headerChatModels
-    : headerAvailableModels;
+  const headerModelsForMenu = (
+    showEmptyState
+      ? emptyComposerMode === "image"
+        ? headerImageModels
+        : headerChatModels
+      : headerAvailableModels
+  ).filter(
+    (m) =>
+      !config.enableModelSearch ||
+      [m.name, m.displayName, m.provider?.providerName]
+        .join(" ")
+        .toLowerCase()
+        .includes(modelQuery.trim().toLowerCase()),
+  );
   const selectEmptyComposerMode = (mode: ChatHomeMode) => {
     if (mode === emptyComposerMode) return;
 
@@ -4112,6 +4291,33 @@ function useChatInnerView() {
       scrollDom?.scrollTop ?? lastObservedScrollTopRef.current;
     scrollDomToBottom();
   }, [renderMessages.length, scrollDomToBottom, scrollRef, setMsgRenderIndex]);
+  const searchTarget = location.state?.focusMessageId;
+  const located = useRef<string>();
+  useEffect(() => {
+    if (!searchTarget || located.current === location.key) return;
+    const index = renderMessages.findIndex((m) => m.id === searchTarget);
+    if (index < 0) return;
+    autoScrollRef.current = false;
+    setAutoScroll(false);
+    setMsgRenderIndex(index - Math.floor(CHAT_PAGE_SIZE / 2));
+    const frame = requestAnimationFrame(() => {
+      const node = readingSurfaceRef.current?.querySelector<HTMLElement>(
+        '[data-message-index="' + index + '"]',
+      );
+      if (!node) return;
+      located.current = location.key;
+      node.scrollIntoView({ block: "center", behavior: "instant" });
+      node.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [
+    location.key,
+    searchTarget,
+    renderMessages,
+    setAutoScroll,
+    setMsgRenderIndex,
+    msgRenderIndex,
+  ]);
   const clearContextDividerRef = useRef<HTMLButtonElement>(null);
   const [chatBodyBottomSafeArea, setChatBodyBottomSafeArea] = useState<
     number | null
@@ -4357,8 +4563,7 @@ function useChatInnerView() {
         },
     code: (text) => {
       if (accessStore.disableFastLink) return;
-      console.log("[Command] got code from url: ", text);
-      showConfirm(Locale.URLCommand.Code + `code = ${text}`).then((res) => {
+      showConfirm(Locale.URLCommand.Code).then((res) => {
         if (res) {
           accessStore.setAccessCode(text);
         }
@@ -4373,12 +4578,10 @@ function useChatInnerView() {
           url?: string;
         };
 
-        console.log("[Command] got settings from url: ", payload);
-
         if (payload.key || payload.url) {
           showConfirm(
             Locale.URLCommand.Settings +
-              `\n${JSON.stringify(payload, null, 4)}`,
+              (payload.url ? " " + new URL(payload.url).origin : ""),
           ).then((res) => {
             if (!res) return;
             const apiKeyLocked =
@@ -4399,7 +4602,7 @@ function useChatInnerView() {
           });
         }
       } catch {
-        console.error("[Command] failed to get settings from url: ", text);
+        console.error("[Command] invalid settings link");
       }
     },
   });
@@ -4624,8 +4827,13 @@ function useChatInnerView() {
       e.preventDefault();
       setUploading(true);
       try {
-        const { fileInfos, imageUrls } =
-          await processAttachmentFiles(pastedFiles);
+        const { fileInfos, imageUrls } = await processAttachmentFiles(
+          pastedFiles,
+          {
+            images: 3 - attachImagesRef.current.length,
+            files: 5 - attachedFilesRef.current.length,
+          },
+        );
         appendAttachments(fileInfos, [...imageUrls, ...pastedImageUrls]);
       } catch (error) {
         console.error("读取粘贴附件失败:", error);
@@ -4635,49 +4843,6 @@ function useChatInnerView() {
         setUploading(false);
       }
       return;
-    } else {
-      // 处理粘贴的文本
-      const text = e.clipboardData.getData("text/plain");
-      if (text && text.length > 1000) {
-        // 如果文本超过1000字符
-        e.preventDefault();
-
-        // 检查文件数量限制
-        if (attachedFiles.length >= 5) {
-          announceComposerStatus(Locale.Chat.Attachments.FileSlotsFull);
-          showToast(Locale.Chat.Attachments.FileSlotsFull);
-          return;
-        }
-
-        // 截断过长的文本内容
-        const maxLength = 100000;
-        const truncatedText =
-          text.length > maxLength
-            ? text.substring(0, maxLength) +
-              `\n\n${Locale.Chat.Attachments.Reader.ContentTruncated(
-                text.length,
-              )}`
-            : text;
-
-        // 将长文本转为文件附件
-        const pastedTextFileName = Locale.Chat.Attachments.PastedTextFile;
-        const file = new File([text], pastedTextFileName, {
-          type: "text/plain",
-        });
-        setAttachedFiles([
-          ...attachedFiles,
-          {
-            name: pastedTextFileName,
-            type: "text/plain",
-            size: text.length,
-            content: truncatedText,
-            originalFile: file,
-          },
-        ]);
-
-        announceComposerStatus(Locale.Chat.Attachments.LongTextConverted);
-        showToast(Locale.Chat.Attachments.LongTextConverted);
-      }
     }
   };
 
@@ -4721,6 +4886,10 @@ function useChatInnerView() {
         setUploading(false);
       },
       kind,
+      {
+        images: 3 - attachImagesRef.current.length,
+        files: 5 - attachedFilesRef.current.length,
+      },
     );
   }
 
@@ -5216,6 +5385,38 @@ function useChatInnerView() {
     onPromptSelect(prompt);
   };
 
+  const chooseBase = (message?: ChatMessage) => {
+    if (streamingMessageIds.length) return;
+    if (message && !canEditImage) {
+      const model =
+        headerImageModels.find(
+          (m) => m.name === message.model && isGptImageGenerationModel(m.name),
+        ) ?? headerImageModels.find((m) => isGptImageGenerationModel(m.name));
+      if (
+        !model ||
+        !selectHeaderModel(model.name + "@" + model.provider?.providerName)
+      ) {
+        showToast(Locale.Chat.ModelMenu.ImageModelUnavailable);
+        return;
+      }
+    }
+    setMarkup(undefined);
+    chatStore.updateTargetSession(session, (s) => {
+      s.imageCreation = {
+        taskId:
+          message?.imageVersion?.taskId ?? message?.id ?? createMessage({}).id,
+        activeVersionId: message?.id,
+        parameters: imageParameters(s.mask.modelConfig),
+      };
+    });
+    announceComposerStatus(
+      message
+        ? t("已选择底图", "Base image selected")
+        : t("已开始新图片", "New image started"),
+    );
+    inputRef.current?.focus();
+    scrollToBottom();
+  };
   // 在_Chat组件中添加状态，记录当前编辑图片所属的消息ID
   const editingImageMessageIdRef = useRef<string | null>(null);
 
@@ -5595,9 +5796,14 @@ function useChatInnerView() {
           >
             <MenuIcon />
           </button>
-          <div className={styles["chat-mobile-topic-title"]}>
-            {!session.topic ? DEFAULT_TOPIC : session.topic}
-          </div>
+          <button
+            type="button"
+            className={styles["chat-mobile-topic-title"]}
+            aria-label={t("更多会话操作", "More conversation actions")}
+            onClick={() => setMoreOpen(true)}
+          >
+            {!session.topic ? DEFAULT_TOPIC : session.topic} ···
+          </button>
           <IconButton
             className={styles["chat-mobile-header-button"]}
             icon={<SettingsIcon />}
@@ -5662,7 +5868,8 @@ function useChatInnerView() {
                   title={Locale.Chat.Actions.RefreshTitle}
                   aria={Locale.Chat.Actions.RefreshTitle}
                   onClick={() => {
-                    showToast(Locale.Chat.Actions.RefreshToast);
+                    if (!isImageMode)
+                      showToast(Locale.Chat.Actions.RefreshToast);
                     chatStore.summarizeSession(true, session);
                   }}
                 />
@@ -5818,50 +6025,45 @@ function useChatInnerView() {
                 }
               />
             ) : isImageOptionsExpanded ? (
-              <div className={styles["chat-image-option-rails"]}>
-                <DiscreteOptionRail<OpenAIImageSize>
-                  id="chat-image-size-options"
-                  ariaLabel={Locale.Chat.ModelMenu.ImageSizeOptions}
-                  title={Locale.Chat.ModelMenu.ImageSize}
-                  options={headerImageSizes}
-                  allowedOptions={headerImageSizes}
-                  value={headerCurrentSize}
-                  locked={!!headerImageSizeLocked}
-                  lockedLabel={
-                    Locale.Settings.GPT56Capabilities.ConfigSource.Locked
-                  }
-                  labels={headerImageSizeLabels}
-                  descriptions={headerImageSizeDescriptions}
-                  emphasizeHighest={false}
-                  onChange={selectHeaderImageSize}
-                  onLockedAttempt={() =>
-                    selectHeaderImageSize(headerCurrentSize)
-                  }
-                />
-                {headerImageQualitys.length > 0 && (
-                  <DiscreteOptionRail<OpenAIImageQuality>
-                    id="chat-image-quality-options"
-                    ariaLabel={Locale.Chat.ModelMenu.ImageQualityOptions}
-                    title={Locale.Chat.ModelMenu.ImageQuality}
-                    options={headerImageQualitys}
-                    allowedOptions={headerImageQualitys}
-                    value={headerCurrentQuality}
-                    locked={!!headerImageQualityLocked}
-                    lockedLabel={
-                      Locale.Settings.GPT56Capabilities.ConfigSource.Locked
-                    }
-                    labels={headerImageQualityLabels}
-                    descriptions={headerImageQualityDescriptions}
-                    emphasizeHighest={false}
-                    onChange={selectHeaderImageQuality}
-                    onLockedAttempt={() =>
-                      selectHeaderImageQuality(headerCurrentQuality)
-                    }
-                  />
-                )}
-              </div>
+              <ImageOptions
+                config={session.mask.modelConfig}
+                sizes={headerImageSizes}
+                qualities={headerImageQualitys}
+                size={headerCurrentSize}
+                quality={headerCurrentQuality}
+                onSize={selectHeaderImageSize}
+                onQuality={selectHeaderImageQuality}
+                locked={(field) =>
+                  !!(field === "size"
+                    ? headerImageSizeLocked
+                    : field === "quality"
+                    ? headerImageQualityLocked
+                    : accessStore.lockedFields?.includes(field) ||
+                      session.mask.modelConfigMeta?.[field]?.locked)
+                }
+                onChange={(patch) =>
+                  chatStore.updateTargetSession(session, (s) => {
+                    Object.assign(s.mask.modelConfig, patch);
+                    s.mask.syncGlobalConfig = false;
+                  })
+                }
+              />
             ) : (
               <>
+                {config.enableModelSearch && (
+                  <input
+                    type="search"
+                    className={workspace.search}
+                    data-model-menu-control="true"
+                    aria-label={t("搜索模型", "Search models")}
+                    placeholder={t(
+                      "搜索模型或服务商",
+                      "Search model or provider",
+                    )}
+                    value={modelQuery}
+                    onChange={(e) => setModelQuery(e.currentTarget.value)}
+                  />
+                )}
                 <div
                   className={styles["chat-mobile-model-list"]}
                   role="listbox"
@@ -5908,7 +6110,17 @@ function useChatInnerView() {
                               <span
                                 className={styles["chat-mobile-model-provider"]}
                               >
-                                {providerName}
+                                {providerName} ·{" "}
+                                {isGptImageGenerationModel(model.name)
+                                  ? t("生图与编辑", "Create & edit")
+                                  : isOpenAIImageGenerationModelConfig({
+                                      model: model.name,
+                                      providerName,
+                                    })
+                                  ? t("文字生图", "Text to image")
+                                  : isVisionModel(model.name)
+                                  ? t("支持看图", "Vision")
+                                  : t("对话", "Chat")}
                               </span>
                             )}
                           </span>
@@ -6071,7 +6283,9 @@ function useChatInnerView() {
                     <NeatIcon />
                   </div>
                   <h1 className={styles["chat-empty-title"]}>
-                    {Locale.Chat.EmptyTitle}
+                    {isImageMode
+                      ? t("今天想创作什么？", "What would you like to create?")
+                      : Locale.Chat.EmptyTitle}
                   </h1>
                 </div>
               )}
@@ -6080,8 +6294,8 @@ function useChatInnerView() {
                 ref={readingSurfaceRef}
                 role="list"
                 aria-label={Locale.Chat.Accessibility.MessageList}
-                aria-live="polite"
-                aria-relevant="additions text"
+                aria-live="off"
+                aria-relevant="additions"
                 aria-atomic="false"
               >
                 {(showEmptyState ? [] : messages).map((message, i) => {
@@ -6099,7 +6313,7 @@ function useChatInnerView() {
                     qaMessageIdPrefix != null &&
                     message.id.startsWith(qaMessageIdPrefix);
                   const showActions =
-                    absoluteMessageIndex > 0 &&
+                    (absoluteMessageIndex > 0 || isImageMode) &&
                     !message.streaming &&
                     !message.preview &&
                     message.content.length > 0 &&
@@ -6148,12 +6362,23 @@ function useChatInnerView() {
                       : getMessageTextContent(message);
                   const messageImages = getMessageImages(message);
                   const singleMessageImageLabel = getMessageImageLabel(0, 1);
+                  const versionNumber =
+                    versions.findIndex((v) => v.id === message.id) + 1;
+                  const imageActions =
+                    !isUser &&
+                    !isContext &&
+                    !message.streaming &&
+                    (versionNumber > 0 ||
+                      (!!message.imageIssue &&
+                        session.messages.indexOf(message) >=
+                          (session.clearContextIndex ?? 0)));
 
                   return (
                     <Fragment key={messageRenderIdentity}>
                       <div
                         className={clsx(
                           styles["chat-message-row"],
+                          message.id === searchTarget && workspace.match,
                           isUser
                             ? styles["chat-message-row-user"]
                             : styles["chat-message-row-assistant"],
@@ -6173,13 +6398,14 @@ function useChatInnerView() {
                             ? "markdown-stress-qa-message"
                             : undefined
                         }
+                        tabIndex={message.id === searchTarget ? -1 : undefined}
                         data-message-anchor={messageRenderIdentity}
                         data-message-index={absoluteMessageIndex}
                       >
                         <div className={styles["chat-message-container"]}>
                           <div className={styles["chat-message-header"]}>
                             <div className={styles["chat-message-avatar"]}>
-                              {!isUser && (
+                              {!isUser && !imageActions && (
                                 <div className={styles["chat-message-edit"]}>
                                   <IconButton
                                     icon={<EditIcon />}
@@ -6287,6 +6513,7 @@ function useChatInnerView() {
                                       styles["chat-message-item-image"]
                                     }
                                     src={messageImages[0]}
+                                    thumbnail={message.imageVersion?.thumbnail}
                                     alt={singleMessageImageLabel}
                                     actionLabels={getImageActionLabels(
                                       singleMessageImageLabel,
@@ -6306,7 +6533,21 @@ function useChatInnerView() {
                             )}
                           </div>
 
-                          {showActions && (
+                          {imageActions && (
+                            <ImageResultActions
+                              message={message}
+                              number={versionNumber}
+                              disabled={
+                                !!streamingMessageIds.length || isLoading
+                              }
+                              historyOff={historyOff}
+                              onSelect={() => chooseBase(message)}
+                              onRetry={(opts) => onResend(message, opts)}
+                              onDownload={downloadImage}
+                              onDelete={() => onDelete(message.id)}
+                            />
+                          )}
+                          {showActions && !imageActions && (
                             <div
                               className={styles["chat-message-actions"]}
                               role="group"
@@ -6523,6 +6764,129 @@ function useChatInnerView() {
               )}
             </div>
 
+            {showEmptyState &&
+              !isImageMode &&
+              !composerQaScenario &&
+              !userInput &&
+              !hasComposerAttachments && (
+                <div className={workspace.quick}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatActionMenu(true);
+                      openPromptLibrary();
+                    }}
+                  >
+                    {Locale.Chat.ChatToolMenu.PromptLibrary}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleUploadAttachments("file")}
+                  >
+                    {t("分析文件", "Analyze file")}
+                  </button>
+                  {headerImageModels.length > 0 && !headerModelLocked && (
+                    <button
+                      type="button"
+                      onClick={() => selectEmptyComposerMode("image")}
+                    >
+                      {t("创作图片", "Create image")}
+                    </button>
+                  )}
+                </div>
+              )}
+            {isImageMode && !composerQaScenario && (
+              <ImageCreationControls
+                versions={versions}
+                base={baseImage}
+                historyOff={historyOff}
+                onSelect={chooseBase}
+                compact={isCompactScreen}
+                disabled={
+                  !!streamingMessageIds.length || uploading || isLoading
+                }
+                canReview={
+                  !!userInput.trim() && config.imagePromptOptimization !== false
+                }
+                onReview={() => doSubmit(userInput, true)}
+                onTemplate={(text) => {
+                  setUserInput((prev) => (prev ? prev + "\n" + text : text));
+                  inputRef.current?.focus();
+                }}
+                onMark={
+                  baseImage && isGptImageFlare(headerCurrentModel)
+                    ? () =>
+                        currentMarkup ? setMarkup(undefined) : setMarking(true)
+                    : undefined
+                }
+                marked={!!currentMarkup}
+                onChangeMode={
+                  !showEmptyState &&
+                  !headerModelLocked &&
+                  headerChatModels.length
+                    ? () => selectEmptyComposerMode("chat")
+                    : undefined
+                }
+              />
+            )}
+            {!isImageMode &&
+              !showEmptyState &&
+              !headerModelLocked &&
+              headerImageModels.length > 0 &&
+              !composerQaScenario && (
+                <div className={workspace.quick}>
+                  <button
+                    type="button"
+                    onClick={() => selectEmptyComposerMode("image")}
+                  >
+                    {baseImage
+                      ? t("继续改图", "Resume image")
+                      : t("图片创作", "Create image")}
+                  </button>
+                </div>
+              )}
+            {userInput.length > 3000 && !fileSlotsFull && !isImageMode && (
+              <div className={workspace.quick}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const text = userInput;
+                    const file = new File(
+                      [text],
+                      Locale.Chat.Attachments.LongTextFile,
+                      { type: "text/plain" },
+                    );
+                    setAttachedFiles((prev) => [
+                      ...prev,
+                      {
+                        name: file.name,
+                        type: file.type,
+                        size: file.size,
+                        content: text,
+                        originalFile: file,
+                      },
+                    ]);
+                    setUserInput("");
+                    showToast(Locale.Chat.Attachments.TextConverted, {
+                      text: Locale.Home.Revert,
+                      onClick: () => {
+                        setAttachedFiles((prev) =>
+                          prev.filter((item) => item.originalFile !== file),
+                        );
+                        setUserInput((prev) => text + prev);
+                      },
+                    });
+                  }}
+                >
+                  {t("将长文本转为附件", "Convert long text to attachment")}
+                </button>
+              </div>
+            )}
+            {uploading && (
+              <div className={workspace.quick} role="status">
+                {t("正在读取附件…", "Reading attachments…")}
+              </div>
+            )}
             <div
               ref={chatComposerShellRef}
               className={clsx(styles["chat-input-row"], {
@@ -6625,12 +6989,27 @@ function useChatInnerView() {
                   ref={inputRef}
                   className={styles["chat-input"]}
                   placeholder={
-                    isCompactScreen
-                      ? Locale.Chat.MobileInput
+                    pendingClarification
+                      ? t("补充要求…", "Add details…")
+                      : isImageMode
+                      ? baseImage
+                        ? t("想改哪里？", "Edit…")
+                        : isCompactScreen
+                        ? t("描述画面", "Describe…")
+                        : t(
+                            "描述画面，或添加参考图",
+                            "Describe an image or add a reference",
+                          )
+                      : isCompactScreen
+                      ? t("输入消息", "Message")
                       : Locale.Chat.Input(submitKey)
                   }
                   aria-label={
-                    isCompactScreen
+                    isImageMode
+                      ? baseImage
+                        ? t("描述修改要求", "Describe the edit")
+                        : t("描述图片", "Describe an image")
+                      : isCompactScreen
                       ? Locale.Chat.MobileInput
                       : Locale.Chat.Input(submitKey)
                   }
@@ -6707,12 +7086,33 @@ function useChatInnerView() {
                       </span>
                     </>
                   )}
+                  {!showMobileModelSelector &&
+                    !isImageMode &&
+                    !isCompactScreen &&
+                    showHeaderReasoningControl && (
+                      <>
+                        <span className={styles["chat-input-model-name"]}>
+                          {headerCurrentModelName.replace(
+                            /^gpt-([\d.]+)-/i,
+                            "$1 ",
+                          )}
+                        </span>
+                        <span className={styles["chat-input-model-separator"]}>
+                          ·
+                        </span>
+                      </>
+                    )}
                   <span className={styles["chat-input-model-detail"]}>
-                    {showEmptyState && emptyComposerMode === "chat"
-                      ? reasoningLabels[headerCurrentReasoningEffort]
-                      : showEmptyState && emptyComposerMode === "image"
-                      ? imageComposerSummary
-                      : currentModelDetail}
+                    {isImageMode
+                      ? headerCurrentSize === "auto" &&
+                        headerCurrentQuality === "auto"
+                        ? t("图片 · 自动", "Image · Auto")
+                        : t("图片选项", "Options")
+                      : showHeaderReasoningControl
+                      ? (isCompactScreen && !showMobileModelSelector
+                          ? t("思考 · ", "")
+                          : "") + reasoningLabels[headerCurrentReasoningEffort]
+                      : t("模型", "Model")}
                   </span>
                   <span
                     className={styles["chat-input-model-arrow"]}
@@ -6782,7 +7182,7 @@ function useChatInnerView() {
                             styles["attach-image-item"],
                           )}
                           role="listitem"
-                          key={getAttachmentRenderKey("image", image, index)}
+                          key={attachmentKeys[index]}
                           data-attachment-swipe-key={getAttachmentSwipeKey(
                             "image",
                             index,
@@ -6961,7 +7361,10 @@ function useChatInnerView() {
                                     {file.name}
                                   </div>
                                   <div className={styles["attach-file-size"]}>
-                                    {fileTypeLabel} · {fileSizeLabel}
+                                    {fileTypeLabel} · {fileSizeLabel} ·{" "}
+                                    {file.truncated
+                                      ? t("部分读取", "Partial")
+                                      : t("已读取", "Ready")}
                                   </div>
                                 </div>
                               </div>
@@ -7052,6 +7455,10 @@ function useChatInnerView() {
                   aria={
                     displayedComposerSubmitState === "stop"
                       ? Locale.Chat.InputActions.Stop
+                      : isImageMode
+                      ? baseImage
+                        ? t("修改图片", "Edit image")
+                        : t("生成图片", "Generate image")
                       : Locale.Chat.Send
                   }
                   onClick={
@@ -7082,6 +7489,47 @@ function useChatInnerView() {
           )}
         </div>
       </div>
+      {marking && baseImage && (
+        <ImageEditor
+          imageUrl={getMessageImages(baseImage)[0]}
+          markupOnly
+          title={t(
+            "圈出修改区域，保存后描述想要的修改",
+            "Mark an area, then describe the change",
+          )}
+          onSave={(overlay) => setMarkup({ baseId: baseImage.id, overlay })}
+          onClose={() => setMarking(false)}
+        />
+      )}
+      {moreOpen && (
+        <div className="modal-mask">
+          <Modal
+            title={t("会话操作", "Conversation actions")}
+            onClose={() => setMoreOpen(false)}
+          >
+            <div className={workspace.choices}>
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreOpen(false);
+                  setIsEditingMessage(true);
+                }}
+              >
+                {Locale.Chat.EditMessage.Title}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreOpen(false);
+                  setShowExport(true);
+                }}
+              >
+                {Locale.Chat.Actions.Export}
+              </button>
+            </div>
+          </Modal>
+        </div>
+      )}
       {showExport && (
         <ExportMessageModal onClose={() => setShowExport(false)} />
       )}

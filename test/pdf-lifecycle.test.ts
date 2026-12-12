@@ -56,13 +56,13 @@ describe("PDF loading task lifecycle", () => {
       },
     });
 
-    const result = await readAttachmentFile(
-      new File([new Uint8Array([1])], "broken.pdf", {
-        type: "application/pdf",
-      }),
-    );
-
-    expect(result.content).toBeTruthy();
+    await expect(
+      readAttachmentFile(
+        new File([new Uint8Array([1])], "broken.pdf", {
+          type: "application/pdf",
+        }),
+      ),
+    ).rejects.toThrow();
     expect(destroy).toHaveBeenCalledTimes(1);
     expect(consoleError).toHaveBeenCalled();
     consoleError.mockRestore();

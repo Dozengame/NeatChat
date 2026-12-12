@@ -1,5 +1,10 @@
 import { restoreOpenAIReasoningContext } from "./openai-responses";
-import { recoverInterruptedStreams } from "../client/controller";
+import {
+  ChatControllerPool,
+  recoverInterruptedStreams,
+} from "../client/controller";
+import { hasClosedResponsesFunctionTrace } from "./rolling-history";
+import type { ChatMessage } from "../store/chat-types";
 import { stripRetiredBuiltinContext } from "../masks/migration";
 import {
   resolveContextBoundary,
@@ -8,14 +13,19 @@ import {
 import { ChatSession, useChatStore } from "../store/chat";
 import { applyPublicAppConfig, useAccessStore } from "../store/access";
 import { useAppConfig } from "../store/config";
-import { useMaskStore } from "../store/mask";
-import { usePromptStore } from "../store/prompt";
+import { type Mask, useMaskStore } from "../store/mask";
+import { SearchService, usePromptStore } from "../store/prompt";
 import { StoreKey } from "../constant";
 import { migrateCustomInstructionPreference } from "./custom-instruction-preference";
-import type { PublicAppConfig, ModelConfigMeta } from "./public-app-config";
+import type { ModelConfigMeta } from "./public-app-config";
+import { MODEL_CONFIG_FIELDS } from "./server-model-defaults";
 import { DEFAULT_CONTEXT_BUDGET_TOKENS } from "./context-budget";
+import { getCreationImages } from "./image-creation";
+import { type BackupImages, localizeCacheReferences } from "./backup-images";
 
 function cloneSyncState<T>(value: T): T {
+  // Keep the copy detached without building a second full backup string on modern browsers.
+  if (typeof structuredClone === "function") return structuredClone(value);
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
@@ -88,7 +98,6 @@ export type GetStoreState<T> = T extends { getState: () => infer U }
 
 const LocalStateSetters = {
   [StoreKey.Chat]: useChatStore.setState,
-  [StoreKey.Access]: useAccessStore.setState,
   [StoreKey.Config]: useAppConfig.setState,
   [StoreKey.Mask]: useMaskStore.setState,
   [StoreKey.Prompt]: usePromptStore.setState,
@@ -96,8 +105,15 @@ const LocalStateSetters = {
 
 const LocalStateGetters = {
   [StoreKey.Chat]: () => getNonFunctionFileds(useChatStore.getState()),
-  [StoreKey.Access]: () => getNonFunctionFileds(useAccessStore.getState()),
-  [StoreKey.Config]: () => getNonFunctionFileds(useAppConfig.getState()),
+  [StoreKey.Access]: () => ({
+    serverConfigSnapshot: useAccessStore.getState().serverConfigSnapshot,
+  }),
+  [StoreKey.Config]: () => {
+    const { realtimeConfig, ...config } = getNonFunctionFileds(
+      useAppConfig.getState(),
+    );
+    return config;
+  },
   [StoreKey.Mask]: () => getNonFunctionFileds(useMaskStore.getState()),
   [StoreKey.Prompt]: () => getNonFunctionFileds(usePromptStore.getState()),
 } as const;
@@ -117,6 +133,96 @@ type StateMerger = {
   [K in keyof AppState]: Merger<K>;
 };
 
+function validateImageSelection(session: ChatSession) {
+  const state = session.imageCreation;
+  if (!state?.activeVersionId) return;
+  const selected = getCreationImages(session).find(
+    (message) => message.id === state.activeVersionId,
+  );
+  if (
+    !selected ||
+    (selected.imageVersion && selected.imageVersion.taskId !== state.taskId)
+  ) {
+    // An explicit empty choice prevents fallback to an unrelated older image.
+    session.imageCreation = { taskId: state.taskId };
+  }
+}
+
+function toolProgress(message: ChatMessage) {
+  const calls = new Set<string>();
+  const confirmed = new Set<string>();
+  for (const item of message.openaiResponsesOutput ?? []) {
+    if (!isPlainSyncObject(item) || typeof item.call_id !== "string") continue;
+    if (item.type === "function_call") calls.add(item.call_id);
+    if (item.type !== "function_call_output" || typeof item.output !== "string")
+      continue;
+    // Unknown placeholders close the wire trace but are not actual results.
+    if (
+      !/^\{"error":\{"type":"tool_(outcome_unknown|interrupted)"/.test(
+        item.output,
+      )
+    )
+      confirmed.add(item.call_id);
+  }
+  return { calls, confirmed };
+}
+
+// A receiving device may have closed an early streaming placeholder before
+// the source device sent the checkpoint. Apply the same ordering to the
+// detached backup and the live store so the next upload cannot undo it.
+function mergeToolProgress(
+  local: ChatMessage,
+  incoming: ChatMessage,
+): ChatMessage {
+  if (local.role !== incoming.role) return local;
+  if (local.role === "user") {
+    if (!incoming.toolRetryBlocked) return local;
+    if (!local.toolRetryBlocked || (local.isError && !incoming.isError)) {
+      return {
+        ...local,
+        toolRetryBlocked: true,
+        isError: !!local.isError && !!incoming.isError,
+      };
+    }
+    return local;
+  }
+  if (
+    local.role !== "assistant" ||
+    (local.replyTo && incoming.replyTo && local.replyTo !== incoming.replyTo) ||
+    !hasClosedResponsesFunctionTrace(incoming)
+  )
+    return local;
+
+  const completed = (m: ChatMessage) =>
+    !m.streaming &&
+    !m.isError &&
+    !m.openaiResponsesRecoveryPending &&
+    !!(m.content?.length || m.openaiResponseId);
+  if (completed(local)) return local;
+  if (hasClosedResponsesFunctionTrace(local)) {
+    const before = toolProgress(local);
+    const next = toolProgress(incoming);
+    if (
+      [...before.calls].some((id) => !next.calls.has(id)) ||
+      [...before.confirmed].some((id) => !next.confirmed.has(id))
+    )
+      return local;
+    const advances =
+      next.calls.size > before.calls.size ||
+      next.confirmed.size > before.confirmed.size;
+    if (
+      !advances &&
+      !completed(incoming) &&
+      !(
+        local.openaiResponsesRecoveryPending &&
+        incoming.openaiResponsesRecoveryPending === false
+      )
+    )
+      return local;
+  }
+  return cloneSyncState(incoming);
+}
+
 // we merge remote state to local state
 const MergeStates: StateMerger = {
   [StoreKey.Chat]: (localState, remoteState) => {
@@ -126,7 +232,7 @@ const MergeStates: StateMerger = {
         ? nextState.sessions[nextState.currentSessionIndex]?.id
         : undefined;
     // merge sessions
-    const localSessions: Record<string, ChatSession> = {};
+    const localSessions: Record<string, ChatSession> = Object.create(null);
     nextState.sessions.forEach((s) => (localSessions[s.id] = s));
 
     (remoteState.sessions ?? []).forEach((remoteSession) => {
@@ -137,21 +243,42 @@ const MergeStates: StateMerger = {
       if (!localSession) {
         // if remote session is new, just merge it
         const detachedSession = cloneSyncState(remoteSession);
-        detachedSession.mask = stripRetiredBuiltinContext(detachedSession.mask);
+        detachedSession.mask = portableMask(
+          stripRetiredBuiltinContext(detachedSession.mask),
+        );
+        validateImageSelection(detachedSession);
         nextState.sessions.push(detachedSession);
         localSessions[detachedSession.id] = detachedSession;
       } else {
         const boundary = resolveContextBoundary(localSession, remoteSession);
+        if (
+          !localSession.imageCreation &&
+          remoteSession.imageCreation &&
+          (remoteSession.contextBoundaryVersion ?? 0) >=
+            (localSession.contextBoundaryVersion ?? 0)
+        ) {
+          localSession.imageCreation = cloneSyncState(
+            remoteSession.imageCreation,
+          );
+        }
         const originalClear = localSession.clearContextIndex;
         const oldPrefix = localSession.messages.slice(
           0,
           localSession.lastSummarizeIndex,
         );
-        const localMessageIds = new Set(localSession.messages.map((v) => v.id));
+        const positions = new Map(
+          localSession.messages.map((m, i) => [m.id, i]),
+        );
         remoteSession.messages.forEach((m) => {
-          if (!localMessageIds.has(m.id)) {
-            localMessageIds.add(m.id);
+          const index = positions.get(m.id);
+          if (index === undefined) {
+            positions.set(m.id, localSession.messages.length);
             localSession.messages.push(cloneSyncState(m));
+          } else {
+            localSession.messages[index] = mergeToolProgress(
+              localSession.messages[index],
+              m,
+            );
           }
         });
 
@@ -174,12 +301,12 @@ const MergeStates: StateMerger = {
         localSession.deletedClearedMessageIds = boundary.clearedIds.size
           ? Array.from(boundary.clearedIds)
           : undefined;
+        validateImageSelection(localSession);
         if (
           localSession.memoryPrompt &&
           (localSession.clearContextIndex !== originalClear ||
             oldPrefix.some(
-              (message, index) =>
-                message.id !== localSession.messages[index]?.id,
+              (message, index) => message !== localSession.messages[index],
             ))
         ) {
           invalidateHistorySummary(localSession);
@@ -221,17 +348,19 @@ const MergeStates: StateMerger = {
     return {
       ...localState,
       masks: {
-        ...remoteState.masks,
+        ...portableMasks(remoteState.masks),
         ...localState.masks,
       },
     };
   },
-  [StoreKey.Config]: (local, remote) =>
-    mergeWithLocalServerConfig(
-      migrateSyncedPreferences(local),
-      migrateSyncedPreferences(remote),
-    ),
-  [StoreKey.Access]: mergeWithLocalServerConfig,
+  [StoreKey.Config]: (local, remote) => {
+    const current = migrateSyncedPreferences(local);
+    // Legacy snapshots inform preference migration only. They never replace
+    // this deployment's catalogue, policy, credentials or validation state.
+    const incoming = portablePreferences(migrateSyncedPreferences(remote));
+    return mergeWithUpdate(current, { ...current, ...incoming });
+  },
+  [StoreKey.Access]: (local) => local,
 };
 
 function migrateSyncedPreferences(state: AppState[StoreKey.Config]) {
@@ -277,13 +406,151 @@ function migrateSyncedPreferences(state: AppState[StoreKey.Config]) {
   };
 }
 
-function mergeWithLocalServerConfig<
-  T extends { lastUpdateTime?: number; serverConfigSnapshot?: PublicAppConfig },
->(local: T, remote: T) {
+function pickFields<T extends object, K extends keyof T>(
+  source: T,
+  fields: readonly K[],
+): Pick<T, K> {
+  const result = {} as Pick<T, K>;
+  for (const field of fields) {
+    if (Object.hasOwn(source, field)) result[field] = source[field];
+  }
+  return result;
+}
+
+function portableModelConfig(config: Mask["modelConfig"]) {
+  return pickFields(config, [
+    ...MODEL_CONFIG_FIELDS,
+    "top_p",
+    "presence_penalty",
+    "frequency_penalty",
+    "preferredReasoningEffort",
+    "preferredReasoningContext",
+    "preferredReasoningMode",
+    "compressModel",
+    "compressProviderName",
+    "size",
+    "quality",
+    "style",
+    "background",
+    "output_format",
+    "output_compression",
+    "moderation",
+  ]);
+}
+
+function portableMask(mask: Mask): Mask {
   return {
-    ...mergeWithUpdate(local, remote),
-    serverConfigSnapshot: local.serverConfigSnapshot,
+    ...pickFields(mask, [
+      "id",
+      "createdAt",
+      "avatar",
+      "name",
+      "hideContext",
+      "context",
+      "syncGlobalConfig",
+      "modelConfigMeta",
+      "lang",
+      "builtin",
+      "enableArtifacts",
+      "enableCodeFold",
+    ]),
+    // Tool grants are local. An imported preset cannot opt into installed tools.
+    plugin: [],
+    modelConfig: portableModelConfig(mask.modelConfig),
   };
+}
+
+function portableMasks(masks: Record<string, Mask>) {
+  return Object.fromEntries(
+    Object.entries(masks).map(([id, mask]) => [id, portableMask(mask)]),
+  );
+}
+
+function portablePreferences(config: AppState[StoreKey.Config]) {
+  const preferences = pickFields(config, [
+    "lastUpdateTime",
+    "submitKey",
+    "avatar",
+    "fontSize",
+    "fontFamily",
+    "theme",
+    "tightBorder",
+    "sendPreviewBubble",
+    "enableAutoGenerateTitle",
+    "sidebarWidth",
+    "enableArtifacts",
+    "enableCodeFold",
+    "enableCustomInstructions",
+    "customInstructionsOverride",
+    "dontShowMaskSplashScreen",
+    "hideBuiltinMasks",
+    "enableModelSearch",
+    "enableThemeChange",
+    "enablePromptHints",
+    "enableClearContext",
+    "enableShortcuts",
+    "imagePromptOptimization",
+    "webSearchMode",
+  ]);
+  return {
+    ...preferences,
+    ...(config.modelConfig && {
+      modelConfig: portableModelConfig(config.modelConfig),
+    }),
+    ...(config.modelConfigMeta && {
+      modelConfigMeta: pickFields(config.modelConfigMeta, MODEL_CONFIG_FIELDS),
+    }),
+    ...(config.ttsConfig && {
+      ttsConfig: pickFields(config.ttsConfig, [
+        "enable",
+        "autoplay",
+        "engine",
+        "model",
+        "voice",
+        "speed",
+      ]),
+    }),
+  };
+}
+
+// Local exports and both cloud providers share the same portable format.
+export function serializeBackup(state: AppState, imageAssets?: BackupImages) {
+  return JSON.stringify({
+    [StoreKey.Chat]: {
+      sessions: state[StoreKey.Chat].sessions.map((session) => ({
+        ...session,
+        mask: portableMask(session.mask),
+      })),
+    },
+    [StoreKey.Config]: portablePreferences(state[StoreKey.Config]),
+    [StoreKey.Mask]: { masks: portableMasks(state[StoreKey.Mask].masks) },
+    [StoreKey.Prompt]: { prompts: state[StoreKey.Prompt].prompts },
+    imageAssets,
+  });
+}
+
+export function parseBackup(
+  raw: string,
+): Partial<AppState> & { imageAssets?: BackupImages } {
+  const state = JSON.parse(raw);
+  const sessions = state?.[StoreKey.Chat]?.sessions;
+  if (
+    !Array.isArray(sessions) ||
+    sessions.some(
+      (session) =>
+        !session?.id ||
+        !Array.isArray(session.messages) ||
+        !isPlainSyncObject(session.mask?.modelConfig),
+    ) ||
+    (StoreKey.Config in state && !isPlainSyncObject(state[StoreKey.Config])) ||
+    (StoreKey.Mask in state &&
+      !isPlainSyncObject(state[StoreKey.Mask]?.masks)) ||
+    (StoreKey.Prompt in state &&
+      !isPlainSyncObject(state[StoreKey.Prompt]?.prompts))
+  ) {
+    throw new Error("Invalid backup");
+  }
+  return state;
 }
 
 export function getLocalAppState() {
@@ -309,6 +576,7 @@ export function setLocalAppState(appState: AppState) {
   // live identities for in-flight callbacks, while leaving the backup detached.
   const restoreSession = (snapshot: ChatSession) => {
     restoreOpenAIReasoningContext(snapshot.mask.modelConfig);
+    validateImageSelection(snapshot);
     const current = liveSessions.get(snapshot.id);
     if (!current) {
       recoverInterruptedStreams(snapshot);
@@ -323,9 +591,26 @@ export function setLocalAppState(appState: AppState) {
       clearContextIndex: snapshot.clearContextIndex,
       deletedClearedMessageIds: snapshot.deletedClearedMessageIds,
       memorySourceHash: snapshot.memorySourceHash,
-      messages: snapshot.messages.map(
-        (message) => messages.get(message.id) ?? message,
-      ),
+      imageCreation:
+        current.imageCreation?.taskId === snapshot.imageCreation?.taskId &&
+        current.imageCreation?.activeVersionId ===
+          snapshot.imageCreation?.activeVersionId
+          ? current.imageCreation
+          : snapshot.imageCreation,
+      messages: snapshot.messages.map((message) => {
+        const local = messages.get(message.id);
+        if (!local) return message;
+        // Preserve the exact object held by a live callback. The detached
+        // upload still carries the most complete known record.
+        if (
+          local.role === "assistant" &&
+          ChatControllerPool.controllers[
+            ChatControllerPool.key(snapshot.id, local.id)
+          ]
+        )
+          return local;
+        return mergeToolProgress(local, message);
+      }),
     });
     recoverInterruptedStreams(current);
     return current;
@@ -336,7 +621,7 @@ export function setLocalAppState(appState: AppState) {
   restoreOpenAIReasoningContext(modelConfig);
   const restoredState = {
     ...appState,
-    [StoreKey.Config]: { ...config, modelConfig },
+    [StoreKey.Config]: portablePreferences({ ...config, modelConfig }),
     [StoreKey.Chat]: {
       ...chat,
       sessions: chat.sessions.map(restoreSession),
@@ -345,13 +630,24 @@ export function setLocalAppState(appState: AppState) {
         : undefined,
     },
   };
+  // An existing local message can win a merge after an old cloud backup was
+  // restored. Rebind that live object's cache URL to its restored original too.
+  localizeCacheReferences(restoredState);
   Object.entries(LocalStateSetters).forEach(([key, setter]) => {
-    setter(restoredState[key as keyof AppState]);
+    setter(restoredState[key as keyof typeof LocalStateSetters]);
   });
+  if (SearchService?.ready) {
+    SearchService.userEngine.setCollection(
+      Object.values(restoredState[StoreKey.Prompt].prompts),
+    );
+  }
   if (deployment) applyPublicAppConfig(deployment);
 }
 
-export function mergeAppState(localState: AppState, remoteState: AppState) {
+export function mergeAppState(
+  localState: AppState,
+  remoteState: Partial<AppState>,
+) {
   Object.keys(localState).forEach(<T extends keyof AppState>(k: string) => {
     const key = k as T;
     const localStoreState = localState[key];
