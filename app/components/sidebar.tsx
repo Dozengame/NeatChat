@@ -11,6 +11,7 @@ import NeatIcon from "../icons/neat.svg";
 import MenuIcon from "../icons/menu.svg";
 
 import Locale from "../locales";
+import { ConversationCopy } from "../locales/conversations";
 
 import { useChatStore } from "../store/chat";
 import { useAppConfig } from "../store/config";
@@ -37,6 +38,15 @@ const limitSideBarWidth = (x: number) => Math.min(MAX_SIDEBAR_WIDTH, x);
 export function useHotKey() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.defaultPrevented ||
+        e.isComposing ||
+        (e.target instanceof HTMLElement &&
+          e.target.closest(
+            "textarea,input,select,[contenteditable=true],dialog,[role=dialog]:not(#mobile-sidebar-drawer)",
+          ))
+      )
+        return;
       if (e.altKey || e.ctrlKey) {
         if (e.key === "ArrowUp") {
           useChatStore.getState().nextSession(-1);
@@ -339,18 +349,13 @@ export function SideBar(props: {
           <button
             type="button"
             className={styles["sidebar-body-background-action"]}
-            aria-label="Return home"
+            aria-label={ConversationCopy.openHome}
             onClick={() => {
               navigate(Path.Home);
             }}
           />
         }
       >
-        {!shouldNarrow && (
-          <div className={styles["sidebar-section-label"]}>
-            {Locale.SearchChat.Page.Recent}
-          </div>
-        )}
         {!shouldNarrow && <ChatList narrow={shouldNarrow} />}
       </SideBarBody>
       <SideBarTail

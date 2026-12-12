@@ -19,7 +19,7 @@ export function AuthPage() {
       return;
     }
     showToast(
-      accessStore.accessCodeError === "rate_limited"
+      useAccessStore.getState().accessCodeError === "rate_limited"
         ? Locale.Auth.RateLimited
         : Locale.Auth.Invalid,
     );
@@ -39,6 +39,14 @@ export function AuthPage() {
         aria-label={Locale.Auth.Input}
         value={accessStore.accessCode}
         type="text"
+        onKeyDown={(event) => {
+          if (
+            event.key === "Enter" &&
+            !event.nativeEvent.isComposing &&
+            !accessStore.isValidatingAccessCode
+          )
+            void confirmAccessCode();
+        }}
         placeholder={Locale.Auth.Input}
         onChange={(e) => {
           accessStore.setAccessCode(e.currentTarget.value);

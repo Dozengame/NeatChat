@@ -34,318 +34,185 @@ const DRAWING_COLORS = [
 ];
 const BRUSH_SIZES = [2, 5, 10, 20];
 
-export function ImageEditor(props: {
+type EditorProps = {
   imageUrl: string;
   title?: string;
+  markupOnly?: boolean;
   onClose: () => void;
-  onSave: (editedImageUrl: string) => void;
-}) {
+  onSave: (url: string) => void;
+};
+type Point = { x: number; y: number };
+type Stroke = {
+  tool: DrawingTool;
+  points: Point[];
+  color: string;
+  width: number;
+};
+
+export function ImageEditor(props: EditorProps) {
   return useImageEditorView(props);
 }
 
-function useImageEditorView(props: {
-  imageUrl: string;
-  title?: string;
-  onClose: () => void;
-  onSave: (editedImageUrl: string) => void;
-}) {
+function useImageEditorView(props: EditorProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
-  const isDrawingRef = useRef(false);
-  const [color, setColor] = useState("#FF0000"); // 默认红色
+  const [color, setColor] = useState("#FF0000");
   const [brushSize, setBrushSize] = useState(5);
-  const [history, setHistory] = useState<string[]>([]);
-  const [redoStack, setRedoStack] = useState<string[]>([]);
-  const [selectedTool, setSelectedTool] = useState<DrawingTool>(
-    DrawingTool.Brush,
-  );
-  const startPointRef = useRef<{ x: number; y: number } | null>(null);
-  const previewImageRef = useRef<string | null>(null);
-  const originalImageRef = useRef<HTMLImageElement | null>(null);
+  const [selectedTool, setSelectedTool] = useState(DrawingTool.Brush);
   const prevBrushSizeRef = useRef(5);
-
-  // 初始化Canvas
+  const [history, setHistory] = useState<Stroke[]>([]);
+  const [redoStack, setRedoStack] = useState<Stroke[]>([]);
+  const current = useRef<Stroke>();
+  const original = useRef<HTMLImageElement>();
+  const [ready, setReady] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const frame = useRef<number>();
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
-
-    const context = canvas.getContext("2d");
-    if (!context) return;
-
-    ctxRef.current = context;
-
-    // 加载图片
+    const ctx = canvas?.getContext("2d");
+    if (!ctx || !canvas) return;
+    ctxRef.current = ctx;
     const image = new Image();
     image.crossOrigin = "anonymous";
     image.onload = () => {
-      // 调整canvas大小以适应图片
-      canvas.width = image.width;
-      canvas.height = image.height;
-
-      // 绘制图片
-      context.drawImage(image, 0, 0, canvas.width, canvas.height);
-
-      // 保存原始图像
-      originalImageRef.current = image;
-
-      // 保存初始状态到历史记录
-      saveToHistory();
+      canvas.width = image.naturalWidth;
+      canvas.height = image.naturalHeight;
+      original.current = image;
+      canvas.style.backgroundImage =
+        "url(" + JSON.stringify(props.imageUrl) + ")";
+      canvas.style.backgroundSize = "100% 100%";
+      setReady(true);
     };
-
-    // 处理CORS问题
-    image.src = props.imageUrl.replace(/^data:image\/[^;]+/, "data:image/png");
+    image.onerror = () => setFailed(true);
+    image.src = props.imageUrl;
+    return () => {
+      image.onload = null;
+      image.onerror = null;
+      if (frame.current !== undefined) cancelAnimationFrame(frame.current);
+    };
   }, [props.imageUrl]);
 
-  // 保存当前状态到历史记录
-  const saveToHistory = () => {
-    if (!canvasRef.current) return;
-    setHistory((prev) => [...prev, canvasRef.current!.toDataURL()]);
-  };
-
-  // 撤销功能
-  const undo = () => {
-    if (history.length <= 1) return;
-
-    const newHistory = [...history];
-    const lastState = newHistory.pop()!; // 移除当前状态
-
-    // 添加到重做栈
-    setRedoStack((prev) => [...prev, lastState]);
-
-    // 恢复到上一个状态
+  // Keep one transparent layer and a compact stroke history. Only encode on save.
+  const paint = (stroke: Stroke) => {
     const ctx = ctxRef.current;
-    if (ctx && canvasRef.current) {
-      const img = new Image();
-      img.onload = () => {
-        ctx.clearRect(
-          0,
-          0,
-          canvasRef.current!.width,
-          canvasRef.current!.height,
-        );
-        ctx.drawImage(img, 0, 0);
-      };
-      img.src = newHistory[newHistory.length - 1];
-    }
-
-    setHistory(newHistory);
-  };
-
-  // 重做功能
-  const redo = () => {
-    if (redoStack.length === 0) return;
-
-    const newRedoStack = [...redoStack];
-    const stateToRestore = newRedoStack.pop()!;
-
-    // 将当前状态添加到历史
-    setHistory((prev) => [...prev, stateToRestore]);
-
-    // 恢复状态
-    const ctx = ctxRef.current;
-    if (ctx && canvasRef.current) {
-      const img = new Image();
-      img.onload = () => {
-        ctx.clearRect(
-          0,
-          0,
-          canvasRef.current!.width,
-          canvasRef.current!.height,
-        );
-        ctx.drawImage(img, 0, 0);
-      };
-      img.src = stateToRestore;
-    }
-
-    setRedoStack(newRedoStack);
-  };
-
-  // 开始绘制
-  const startDrawing = (
-    e:
-      | React.MouseEvent<HTMLCanvasElement>
-      | React.TouchEvent<HTMLCanvasElement>,
-  ) => {
-    const ctx = ctxRef.current;
-    if (!ctx || !canvasRef.current) return;
-    isDrawingRef.current = true;
-
-    const rect = canvasRef.current.getBoundingClientRect();
-    const scaleX = canvasRef.current.width / rect.width;
-    const scaleY = canvasRef.current.height / rect.height;
-
-    let x: number, y: number;
-    if ("touches" in e) {
-      x = (e.touches[0].clientX - rect.left) * scaleX;
-      y = (e.touches[0].clientY - rect.top) * scaleY;
-    } else {
-      x = (e.clientX - rect.left) * scaleX;
-      y = (e.clientY - rect.top) * scaleY;
-    }
-
-    // 对于形状工具，记录起始点
-    if (
-      selectedTool !== DrawingTool.Brush &&
-      selectedTool !== DrawingTool.Eraser
-    ) {
-      startPointRef.current = { x, y };
-      // 保存当前状态用于预览
-      previewImageRef.current = canvasRef.current.toDataURL();
-    } else {
-      // 自由绘制模式或橡皮擦模式
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineWidth = brushSize;
-      ctx.lineCap = "round";
-
-      if (selectedTool === DrawingTool.Eraser) {
-        // 新版橡皮擦：通过绘制原始图像来"擦除"
-        eraseAt(x, y, brushSize / 2);
-      } else {
-        // 画笔模式
-        ctx.globalCompositeOperation = "source-over";
-        ctx.strokeStyle = color;
-      }
-    }
-  };
-
-  // 添加专门的擦除函数
-  const eraseAt = (x: number, y: number, radius: number) => {
-    const ctx = ctxRef.current;
-    const originalImage = originalImageRef.current;
-    if (!ctx || !originalImage || !canvasRef.current) return;
-
-    const lastDrawingState = history[history.length - 1];
-    if (!lastDrawingState) return;
-
-    // 保存当前状态
+    if (!ctx) return;
+    const { points, tool, color, width } = stroke;
+    const first = points[0],
+      last = points[points.length - 1];
     ctx.save();
-
-    // 创建圆形剪切区域（即橡皮擦形状）
-    ctx.beginPath();
-    ctx.arc(x, y, radius, 0, Math.PI * 2);
-    ctx.clip();
-
-    // 从上一个历史状态中获取当前绘制
-    const currentImg = new Image();
-    currentImg.onload = () => {
-      const ctx = ctxRef.current;
-      const originalImage = originalImageRef.current;
-      if (!ctx || !originalImage || !canvasRef.current) return;
-
-      // 清除该区域
-      ctx.clearRect(x - radius, y - radius, radius * 2, radius * 2);
-
-      // 在该区域绘制原始图像
-      ctx.drawImage(
-        originalImage,
-        x - radius,
-        y - radius,
-        radius * 2,
-        radius * 2,
-        x - radius,
-        y - radius,
-        radius * 2,
-        radius * 2,
-      );
-
-      // 恢复上下文状态
-      ctx.restore();
-    };
-    currentImg.src = lastDrawingState;
-  };
-
-  // 绘制
-  const draw = (
-    e:
-      | React.MouseEvent<HTMLCanvasElement>
-      | React.TouchEvent<HTMLCanvasElement>,
-  ) => {
-    const ctx = ctxRef.current;
-    if (!isDrawingRef.current || !ctx || !canvasRef.current) return;
-
-    const rect = canvasRef.current.getBoundingClientRect();
-    const scaleX = canvasRef.current.width / rect.width;
-    const scaleY = canvasRef.current.height / rect.height;
-
-    let x: number, y: number;
-    if ("touches" in e) {
-      x = (e.touches[0].clientX - rect.left) * scaleX;
-      y = (e.touches[0].clientY - rect.top) * scaleY;
-    } else {
-      x = (e.clientX - rect.left) * scaleX;
-      y = (e.clientY - rect.top) * scaleY;
-    }
-
-    if (selectedTool === DrawingTool.Brush) {
-      // 画笔模式
-      ctx.lineTo(x, y);
-      ctx.stroke();
-    } else if (selectedTool === DrawingTool.Eraser) {
-      // 橡皮擦模式 - 使用新的擦除函数
-      eraseAt(x, y, brushSize / 2);
-    } else if (startPointRef.current && previewImageRef.current) {
-      const startPoint = startPointRef.current;
-      // 形状绘制模式 - 预览
-      const img = new Image();
-      img.onload = () => {
-        ctx.globalCompositeOperation = "source-over"; // 重置为默认模式
-        ctx.clearRect(
-          0,
-          0,
-          canvasRef.current!.width,
-          canvasRef.current!.height,
-        );
-        ctx.drawImage(img, 0, 0);
-
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    switch (tool) {
+      case DrawingTool.Line:
+        drawLine(first.x, first.y, last.x, last.y);
+        break;
+      case DrawingTool.Arrow:
+        drawArrow(first.x, first.y, last.x, last.y);
+        break;
+      case DrawingTool.Rectangle:
+        drawRectangle(first.x, first.y, last.x, last.y);
+        break;
+      case DrawingTool.Circle:
+        drawCircle(first.x, first.y, last.x, last.y);
+        break;
+      default:
+        if (tool === DrawingTool.Eraser)
+          ctx.globalCompositeOperation = "destination-out";
         ctx.beginPath();
-        ctx.lineWidth = brushSize;
-        ctx.strokeStyle = color;
-
-        switch (selectedTool) {
-          case DrawingTool.Line:
-            drawLine(startPoint.x, startPoint.y, x, y);
-            break;
-          case DrawingTool.Arrow:
-            drawArrow(startPoint.x, startPoint.y, x, y);
-            break;
-          case DrawingTool.Rectangle:
-            drawRectangle(startPoint.x, startPoint.y, x, y);
-            break;
-          case DrawingTool.Circle:
-            drawCircle(startPoint.x, startPoint.y, x, y);
-            break;
-        }
-      };
-      img.src = previewImageRef.current;
+        ctx.moveTo(first.x, first.y);
+        for (const point of points) ctx.lineTo(point.x, point.y);
+        ctx.stroke();
     }
+    ctx.restore();
   };
-
-  // 结束绘制
-  const endDrawing = () => {
-    if (!isDrawingRef.current) return;
-    isDrawingRef.current = false;
-
-    const ctx = ctxRef.current;
-    if (ctx) {
-      ctx.closePath();
-      ctx.globalCompositeOperation = "source-over"; // 重置为默认模式
+  const redraw = (strokes: Stroke[]) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    ctxRef.current?.clearRect(0, 0, canvas.width, canvas.height);
+    strokes.forEach(paint);
+  };
+  const undo = () => {
+    const last = history.at(-1);
+    if (!last) return;
+    const next = history.slice(0, -1);
+    setHistory(next);
+    setRedoStack([...redoStack, last]);
+    redraw(next);
+  };
+  const redo = () => {
+    const last = redoStack.at(-1);
+    if (!last) return;
+    setHistory([...history, last]);
+    setRedoStack(redoStack.slice(0, -1));
+    paint(last);
+  };
+  const coords = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const el = e.currentTarget;
+    const rect = el.getBoundingClientRect();
+    return {
+      x: ((e.clientX - rect.left) * el.width) / rect.width,
+      y: ((e.clientY - rect.top) * el.height) / rect.height,
+    };
+  };
+  const startDrawing = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!ready || !e.isPrimary || e.button !== 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    current.current = {
+      tool: selectedTool,
+      width: brushSize,
+      color,
+      points: [coords(e)],
+    };
+  };
+  const draw = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const stroke = current.current;
+    if (!stroke || !e.isPrimary) return;
+    const point = coords(e);
+    if (
+      stroke.tool === DrawingTool.Brush ||
+      stroke.tool === DrawingTool.Eraser
+    ) {
+      const previous = stroke.points[stroke.points.length - 1];
+      stroke.points.push(point);
+      paint({ ...stroke, points: [previous, point] });
+      return;
     }
-
-    // 重置状态
-    startPointRef.current = null;
-    previewImageRef.current = null;
-
-    // 保存到历史记录并清空重做栈
-    saveToHistory();
+    stroke.points[1] = point;
+    if (frame.current === undefined)
+      frame.current = requestAnimationFrame(() => {
+        frame.current = undefined;
+        redraw(history);
+        paint(stroke);
+      });
+  };
+  const endDrawing = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const stroke = current.current;
+    if (!stroke || !event.isPrimary) return;
+    if (frame.current !== undefined) cancelAnimationFrame(frame.current);
+    frame.current = undefined;
+    current.current = undefined;
+    if (event.type === "pointercancel") {
+      redraw(history);
+      return;
+    }
+    const next = [...history, stroke];
+    redraw(next);
+    setHistory(next);
     setRedoStack([]);
   };
-
-  // 保存编辑后的图片
   const saveEditedImage = () => {
-    if (!canvasRef.current) return;
-    const editedImageUrl = canvasRef.current.toDataURL("image/png");
-    props.onSave(editedImageUrl);
+    const canvas = canvasRef.current;
+    if (!canvas || !original.current) return;
+    const output = document.createElement("canvas");
+    output.width = canvas.width;
+    output.height = canvas.height;
+    const ctx = output.getContext("2d");
+    if (!ctx) return;
+    if (!props.markupOnly) ctx.drawImage(original.current, 0, 0);
+    ctx.drawImage(canvas, 0, 0);
+    props.onSave(output.toDataURL("image/png"));
     props.onClose();
   };
 
@@ -419,7 +286,7 @@ function useImageEditorView(props: {
             bordered
             text={Locale.ImageEditor.Undo}
             onClick={undo}
-            disabled={history.length <= 1}
+            disabled={history.length === 0}
           />,
           <IconButton
             key="redo"
@@ -442,6 +309,7 @@ function useImageEditorView(props: {
             bordered
             text={Locale.UI.Confirm}
             type="primary"
+            disabled={!ready || (!!props.markupOnly && history.length === 0)}
             onClick={saveEditedImage}
           />,
         ]}
@@ -611,15 +479,18 @@ function useImageEditorView(props: {
             </div>
           </div>
           <div className={styles["canvas-container"]}>
+            {failed && (
+              <p role="alert">
+                {Locale.Chat.Attachments.Reader.ImageLoadFailed}
+              </p>
+            )}
             <canvas
               ref={canvasRef}
-              onMouseDown={startDrawing}
-              onMouseMove={draw}
-              onMouseUp={endDrawing}
-              onMouseLeave={endDrawing}
-              onTouchStart={startDrawing}
-              onTouchMove={draw}
-              onTouchEnd={endDrawing}
+              onPointerDown={startDrawing}
+              onPointerMove={draw}
+              onPointerUp={endDrawing}
+              onPointerCancel={endDrawing}
+              style={{ touchAction: "none" }}
               className={styles["editor-canvas"]}
             />
           </div>

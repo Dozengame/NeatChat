@@ -98,6 +98,13 @@ export function ConfigForm({
                       />
                       <IconButton
                         icon={<DeleteIcon />}
+                        aria={
+                          Locale.Chat.Actions.Delete +
+                          " " +
+                          itemLabel +
+                          " " +
+                          (row.index + 1)
+                        }
                         className={styles["delete-button"]}
                         onClick={() => {
                           removeRowId(key, row.index);
@@ -137,7 +144,13 @@ export function ConfigForm({
               <ListItem key={key} title={key} subTitle={prop.description}>
                 <input
                   aria-label={key}
-                  type="text"
+                  aria-required={!!prop.required}
+                  autoComplete="off"
+                  type={
+                    /key|token|password|secret|connection.string/i.test(key)
+                      ? "password"
+                      : "text"
+                  }
                   value={currentValue}
                   placeholder={Locale.Mcp.Market.ConfigModal.InputPlaceholder.replace(
                     "{0}",

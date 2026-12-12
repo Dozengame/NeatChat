@@ -478,6 +478,7 @@ function useModelConfigListView(props: {
         >
           <Select
             aria-label={Locale.Settings.ImageGeneration.Size}
+            disabled={isLocked("size")}
             value={currentImageSize}
             onChange={(e) => {
               updateUnlocked(["size"], (config) => {
@@ -499,6 +500,7 @@ function useModelConfigListView(props: {
           >
             <Select
               aria-label={Locale.Settings.ImageGeneration.Quality}
+              disabled={isLocked("quality")}
               value={currentImageQuality}
               onChange={(e) => {
                 updateUnlocked(["quality"], (config) => {
@@ -522,6 +524,7 @@ function useModelConfigListView(props: {
           >
             <Select
               aria-label={Locale.SdPanel.ImageStyle}
+              disabled={isLocked("style")}
               value={props.modelConfig.style ?? "vivid"}
               onChange={(e) => {
                 updateUnlocked(["style"], (config) => {

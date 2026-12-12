@@ -16,6 +16,7 @@ type ImagePreviewHandler = (
 
 type MessageImagePreviewProps = {
   src: string;
+  thumbnail?: string;
   alt?: string;
   className: string;
   actionLabels: ReturnType<typeof getImageActionLabels>;
@@ -43,7 +44,7 @@ export function MessageImagePreview(props: MessageImagePreviewProps) {
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
           className={props.className}
-          src={props.src}
+          src={props.thumbnail ?? props.src}
           alt={props.alt ?? ""}
           loading="lazy"
           decoding="async"

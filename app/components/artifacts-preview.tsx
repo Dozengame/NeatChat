@@ -9,6 +9,8 @@ import {
 } from "react";
 import { nanoid } from "nanoid";
 import styles from "./artifacts.module.scss";
+import feedback from "./preview-feedback.module.scss";
+import Locale from "../locales";
 
 type HTMLPreviewProps = {
   code: string;
@@ -67,6 +69,15 @@ export const HTMLPreview = forwardRef<HTMLPreviewHander, HTMLPreviewProps>(
     );
     const [iframeHeight, setIframeHeight] = useState(600);
     const [title, setTitle] = useState("");
+    const [status, setStatus] = useState<
+      "loading" | "ready" | "failed" | "error"
+    >("loading");
+
+    useEffect(() => {
+      if (!isApproved || status !== "loading") return;
+      const timer = window.setTimeout(() => setStatus("failed"), 10000);
+      return () => window.clearTimeout(timer);
+    }, [frameId, isApproved, status]);
 
     useEffect(() => {
       onApprovalChange?.(isApproved);
@@ -94,6 +105,7 @@ export const HTMLPreview = forwardRef<HTMLPreviewHander, HTMLPreviewProps>(
 
     useEffect(() => {
       loadedFrameRef.current = null;
+      setStatus("loading");
       setIframeHeight(600);
       setTitle("");
     }, [frameId]);
@@ -109,6 +121,10 @@ export const HTMLPreview = forwardRef<HTMLPreviewHander, HTMLPreviewProps>(
           return;
         }
 
+        if (event.data.error === true) {
+          setStatus("error");
+          return;
+        }
         const nextHeight = Number(event.data.height);
         const nextTitle =
           typeof event.data.title === "string" ? event.data.title.trim() : "";
@@ -132,6 +148,7 @@ export const HTMLPreview = forwardRef<HTMLPreviewHander, HTMLPreviewProps>(
         setTitle(nextTitle);
         if (loadedFrameRef.current !== frameId) {
           loadedFrameRef.current = frameId;
+          setStatus((current) => (current === "error" ? current : "ready"));
           onLoad?.(nextTitle || accessibleTitle);
         }
       };
@@ -166,7 +183,7 @@ export const HTMLPreview = forwardRef<HTMLPreviewHander, HTMLPreviewProps>(
     const srcDoc = useMemo(() => {
       const policy =
         "default-src 'none'; img-src data: blob:; media-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'";
-      const safetyHeader = `<meta http-equiv="Content-Security-Policy" content="${policy}"><script>window.addEventListener("DOMContentLoaded", () => { const body = document.body; const root = document.documentElement; const report = () => parent.postMessage({id: '${frameId}', height: body.clientHeight, title: document.title, scrollWidth: Math.max(body.scrollWidth, root.scrollWidth), clientWidth: window.innerWidth}, '*'); const observer = new ResizeObserver(report); observer.observe(body); observer.observe(root); window.addEventListener('load', report, { once: true }); report(); })</script>`;
+      const safetyHeader = `<meta http-equiv="Content-Security-Policy" content="${policy}"><script>(() => { const reportPreviewFailure = () => parent.postMessage({id: '${frameId}', error: true}, '*'); window.addEventListener("error", reportPreviewFailure, true); window.addEventListener("unhandledrejection", reportPreviewFailure); window.addEventListener("DOMContentLoaded", () => { const body = document.body; const root = document.documentElement; const report = () => parent.postMessage({id: '${frameId}', height: body.clientHeight, title: document.title, scrollWidth: Math.max(body.scrollWidth, root.scrollWidth), clientWidth: window.innerWidth}, '*'); const observer = new ResizeObserver(report); observer.observe(body); observer.observe(root); window.addEventListener('load', report, { once: true }); report(); }); })()</script>`;
       const source = code.replace(/^\s*<!doctype\s+html[^>]*>/i, "");
       return `<!DOCTYPE html>${safetyHeader}${source}`;
     }, [code, frameId]);
@@ -174,7 +191,11 @@ export const HTMLPreview = forwardRef<HTMLPreviewHander, HTMLPreviewProps>(
     if (!isApproved) {
       return (
         <div className={styles["artifacts-preview-gate"]} style={{ height }}>
+          <p id={previewId} className={feedback.hint}>
+            {Locale.Markdown.PreviewHint}
+          </p>
           <button
+            aria-describedby={previewId}
             ref={runButtonRef}
             type="button"
             className={styles["artifacts-preview-run"]}
@@ -190,21 +211,44 @@ export const HTMLPreview = forwardRef<HTMLPreviewHander, HTMLPreviewProps>(
     }
 
     return (
-      <iframe
-        title={`${accessibleTitle} ${previewId}${title ? `: ${title}` : ""}`}
-        className={styles["artifacts-iframe"]}
-        key={frameId}
-        ref={iframeRef}
-        onFocus={() => {
-          previewHadFocusRef.current = true;
-        }}
-        onBlur={() => {
-          previewHadFocusRef.current = false;
-        }}
-        sandbox="allow-scripts"
-        style={{ height }}
-        srcDoc={srcDoc}
-      />
+      <>
+        {status !== "ready" && (
+          <div
+            className={feedback.notice}
+            role={status === "loading" ? "status" : "alert"}
+          >
+            {status === "loading"
+              ? Locale.Markdown.PreviewLoading
+              : status === "failed"
+              ? Locale.Markdown.PreviewFailed
+              : Locale.Markdown.PreviewError}
+            {status !== "loading" && (
+              <button
+                type="button"
+                onClick={() => setReloadRevision((n) => n + 1)}
+              >
+                {Locale.Export.Artifacts.ReloadTitle}
+              </button>
+            )}
+          </div>
+        )}
+        <iframe
+          onError={() => setStatus("failed")}
+          title={`${accessibleTitle} ${previewId}${title ? `: ${title}` : ""}`}
+          className={styles["artifacts-iframe"]}
+          key={frameId}
+          ref={iframeRef}
+          onFocus={() => {
+            previewHadFocusRef.current = true;
+          }}
+          onBlur={() => {
+            previewHadFocusRef.current = false;
+          }}
+          sandbox="allow-scripts"
+          style={{ height }}
+          srcDoc={srcDoc}
+        />
+      </>
     );
   },
 );

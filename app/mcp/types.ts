@@ -140,7 +140,8 @@ const DEFAULT_MCP_CONFIG: McpConfigData = {
 
 export interface ArgsMapping {
   // 参数映射的类型
-  type: "spread" | "single" | "env";
+  type: "spread" | "single" | "env" | "param";
+  param?: string;
 
   // 参数映射的位置
   position?: number;

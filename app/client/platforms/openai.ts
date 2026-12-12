@@ -21,9 +21,10 @@ import {
   preProcessImageContent,
   uploadImage,
   base64Image2Blob,
-  cacheImageToBase64Image,
+  imageThumbnail,
   stream,
 } from "@/app/utils/chat";
+import { ImagePreparationError, imageCopy } from "@/app/utils/image-creation";
 import { cloudflareAIGatewayUrl } from "@/app/utils/cloudflare";
 import {
   shouldUseOpenAIResponses,
@@ -40,6 +41,7 @@ import {
   finishOpenAIContinuation,
   ResponsesRequestPayload,
 } from "./openai-responses-builder";
+import { serializeOpenAIResponsesBody } from "./openai-responses-body";
 import {
   adaptPluginToolsForResponses,
   extractOpenAIResponsesText,
@@ -71,7 +73,10 @@ import {
   getMessageTextContentWithoutThinking,
 } from "@/app/utils";
 import { fetch } from "@/app/utils/stream";
-import { withAbortTimeoutResponse } from "@/app/utils/request-timeout";
+import {
+  withAbortTimeout,
+  withAbortTimeoutResponse,
+} from "@/app/utils/request-timeout";
 import {
   getAccessRestrictedPublicErrorMessage,
   getPublicUpstreamErrorMessage,
@@ -84,10 +89,7 @@ import {
   estimateOpenAIContextTokens,
   measureOpenAIReasoningTokens,
 } from "@/app/utils/context-budget";
-import {
-  assertOpenAIRequestSize,
-  OPENAI_RESPONSE_ROUND_TIMEOUT_MS,
-} from "@/app/utils/openai-transport";
+import { OPENAI_RESPONSE_ROUND_TIMEOUT_MS } from "@/app/utils/openai-transport";
 import { mergeLLMRequestConfig } from "../request-config";
 import {
   OPENAI_IMAGE_REQUEST_TIMEOUT_MS,
@@ -98,6 +100,7 @@ import {
   getOpenAIImageErrorMessage,
   getOpenAIImageOutputContentType,
   isGptImageGenerationModel,
+  isGptImageFlare,
   isOpenAIImageGenerationModelConfig,
   parseOpenAIImageResponsePayload,
   type OpenAIImageGenerationRequestPayload,
@@ -143,29 +146,42 @@ function normalizeOpenAIImageOutputFormat(
   return undefined;
 }
 
-async function loadOpenAIImageInput(imageUrl: string, index: number) {
+async function loadOpenAIImageInput(
+  imageUrl: string,
+  index: number,
+  signal: AbortSignal,
+) {
   try {
-    if (imageUrl.startsWith("data:image/")) {
-      const blob = dataUrlToBlob(imageUrl);
-      return { blob, filename: getImageFilename(index, blob) };
-    }
-
-    const response = await fetch(imageUrl, {
-      method: "GET",
-      mode: "cors",
-      credentials: "include",
-    });
-    if (response.ok) {
-      const blob = await response.blob();
-      return { blob, filename: getImageFilename(index, blob) };
-    }
-  } catch (error) {
-    console.warn("[OpenAI Image] failed to load image url directly");
+    if (signal.aborted)
+      throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    const blob = imageUrl.startsWith("data:image/")
+      ? dataUrlToBlob(imageUrl)
+      : await fetch(imageUrl, {
+          method: "GET",
+          mode: "cors",
+          credentials: "same-origin",
+          signal,
+        }).then((response) => {
+          if (!response.ok) throw Error("Image unavailable");
+          return response.blob();
+        });
+    if (
+      !blob.size ||
+      blob.size > 15 * 1024 * 1024 ||
+      !/^image\/(jpeg|png|webp)$/i.test(blob.type)
+    )
+      throw Error("Invalid image");
+    return { blob, filename: getImageFilename(index, blob) };
+  } catch {
+    if (signal.aborted)
+      throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    throw new ImagePreparationError(
+      imageCopy(
+        "无法读取底图或参考图，请重新选择图片。",
+        "Cannot load the base or reference. Choose the image again.",
+      ),
+    );
   }
-
-  const dataUrl = await cacheImageToBase64Image(imageUrl);
-  const blob = dataUrlToBlob(dataUrl);
-  return { blob, filename: getImageFilename(index, blob) };
 }
 
 export interface AzureChatRequestPayload {
@@ -229,6 +245,7 @@ export class ChatGPTApi implements LLMApi {
     res: any,
     options?: {
       imageContentType?: string;
+      onThumbnail?: (src: string) => void;
     },
   ) {
     if (res.error) {
@@ -252,10 +269,19 @@ export class ChatGPTApi implements LLMApi {
         throw new Error(Locale.Error.RequestFailed());
       }
       if (!url && b64_json) {
-        // uploadImage
-        url = await uploadImage(
-          base64Image2Blob(b64_json, options?.imageContentType ?? "image/png"),
+        const original = base64Image2Blob(
+          b64_json,
+          options?.imageContentType ?? "image/png",
         );
+        url = await uploadImage(original);
+        if (options?.onThumbnail) {
+          try {
+            const preview = await imageThumbnail(original);
+            if (preview) options.onThumbnail(preview);
+          } catch {
+            console.warn("[Image] Preview unavailable, using original");
+          }
+        }
       }
       return [
         {
@@ -347,6 +373,7 @@ export class ChatGPTApi implements LLMApi {
     let responsesFunctionExecutors: Record<string, PluginFunctionExecutor> = {};
     const allowTools =
       options.allowTools === true &&
+      options.openaiPurpose !== "image-brief" &&
       options.openaiPurpose !== "summary" &&
       options.openaiPurpose !== "title" &&
       !options.openaiResponsesRecoveryPending;
@@ -394,23 +421,73 @@ export class ChatGPTApi implements LLMApi {
       | OpenAIImageGenerationRequestPayload
       | FormData;
 
+    const controller = new AbortController();
     if (isImageGeneration) {
-      const latestMessage = options.messages.slice(-1)?.pop() as any;
-      const prompt = getMessageTextContent(latestMessage);
-      const imageUrls = getMessageImages(latestMessage);
+      options.onController?.(controller);
+      if (controller.signal.aborted)
+        throw (
+          controller.signal.reason ?? new DOMException("Aborted", "AbortError")
+        );
+      const latestMessage = options.messages.at(-1);
+      const prompt =
+        (options.imageRequest?.markup
+          ? imageCopy(
+              "仅修改标注区域，不保留标记。",
+              "Edit only the marked area and omit the markings.",
+            ) + "\n"
+          : "") +
+        (options.imageRequest?.prompt ??
+          (latestMessage ? getMessageTextContent(latestMessage) : ""));
+      const imageUrls =
+        options.imageRequest?.images ??
+        (latestMessage ? getMessageImages(latestMessage) : []);
+      if (imageUrls.length && !isGptImageGenerationModel(modelConfig.model))
+        throw new ImagePreparationError(
+          imageCopy(
+            "当前模型不支持图片编辑。",
+            "This model does not support editing.",
+          ),
+        );
       if (
         imageUrls.length > 0 &&
         isGptImageGenerationModel(modelConfig.model)
       ) {
-        const images = await Promise.all(
-          imageUrls.map((url, index) => loadOpenAIImageInput(url, index)),
-        );
+        const images = await withAbortTimeout({
+          controller,
+          timeoutMs: REQUEST_TIMEOUT_MS,
+          operation: () =>
+            Promise.all(
+              imageUrls.map((url, index) =>
+                loadOpenAIImageInput(url, index, controller.signal),
+              ),
+            ),
+        });
+        if (controller.signal.aborted)
+          throw (
+            controller.signal.reason ??
+            new DOMException("Aborted", "AbortError")
+          );
         requestPayload = buildOpenAIImageEditFormData({
           model: modelConfig.model,
           prompt,
           config: modelConfig,
           images,
         });
+        if (options.imageRequest?.markup) {
+          if (!isGptImageFlare(modelConfig.model))
+            throw new ImagePreparationError(
+              imageCopy(
+                "此模型不支持区域标注。",
+                "Markup unavailable for this model.",
+              ),
+            );
+          const overlay = dataUrlToBlob(options.imageRequest.markup);
+          if (overlay.type !== "image/png")
+            throw new ImagePreparationError(
+              imageCopy("标注图片格式不正确。", "Invalid markup format."),
+            );
+          requestPayload.append("markup", overlay, "markup.png");
+        }
       } else {
         requestPayload = buildOpenAIImageGenerationPayload({
           model: modelConfig.model,
@@ -422,12 +499,16 @@ export class ChatGPTApi implements LLMApi {
       const visionModel = isVisionModel(options.config.model);
       const messages: ChatOptions["messages"] = await Promise.all(
         options.messages.map(async (v) => {
-          const content =
-            visionModel || Array.isArray(v.content)
-              ? await preProcessImageContent(v.content)
-              : v.role === "assistant" // 如果 role 是 assistant
-              ? getMessageTextContentWithoutThinking(v) // 调用 getMessageTextContentWithoutThinking
-              : getMessageTextContent(v); // 否则调用 getMessageTextContent
+          let content = v.content;
+          if (Array.isArray(content)) {
+            // Responses resolves only the images retained in the final round.
+            if (!useResponses) content = await preProcessImageContent(content);
+          } else if (!visionModel) {
+            content =
+              v.role === "assistant"
+                ? getMessageTextContentWithoutThinking(v)
+                : getMessageTextContent(v);
+          }
           return {
             role: v.role,
             model: v.model,
@@ -463,7 +544,10 @@ export class ChatGPTApi implements LLMApi {
           "";
         const webSearchMode =
           enableWebSearch && !options.openaiResponsesRecoveryPending
-            ? getOpenAIWebSearchMode(latestUserText)
+            ? getOpenAIWebSearchMode(
+                latestUserText,
+                useAppConfig.getState().webSearchMode,
+              )
             : undefined;
         const shouldEnableWebSearch = !!webSearchMode;
         if (webSearchMode === "required") {
@@ -512,8 +596,7 @@ export class ChatGPTApi implements LLMApi {
     }
 
     const shouldStream = !isImageGeneration && !!effectiveStream;
-    const controller = new AbortController();
-    options.onController?.(controller);
+    if (!isImageGeneration) options.onController?.(controller);
 
     try {
       let chatPath = "";
@@ -723,9 +806,23 @@ export class ChatGPTApi implements LLMApi {
             ? requestPayload.output_format
             : undefined,
         );
+        const estimatedInput = preparedResponses
+          ? assertOpenAIContextBudget(
+              preparedResponses.payload,
+              options.openaiContextBudget,
+              preparedResponses.priorInputTokens,
+              preparedResponses.reasoningTokenCounts,
+            )
+          : 0;
         const chatPayload: RequestInit = {
           method: "POST",
-          body: multipartPayload ?? JSON.stringify(requestPayload),
+          body: preparedResponses
+            ? await serializeOpenAIResponsesBody(
+                preparedResponses.payload,
+                controller,
+                chatPath,
+              )
+            : multipartPayload ?? JSON.stringify(requestPayload),
           signal: controller.signal,
           headers: await getHeadersAsync(
             isMultipartRequest,
@@ -744,17 +841,6 @@ export class ChatGPTApi implements LLMApi {
           );
         }
 
-        const estimatedInput = preparedResponses
-          ? assertOpenAIContextBudget(
-              preparedResponses.payload,
-              options.openaiContextBudget,
-              preparedResponses.priorInputTokens,
-              preparedResponses.reasoningTokenCounts,
-            )
-          : 0;
-        // make a fetch request
-        if (useResponses && typeof chatPayload.body === "string")
-          assertOpenAIRequestSize(chatPayload.body);
         const requestTimeoutMs = useResponses
           ? OPENAI_RESPONSE_ROUND_TIMEOUT_MS
           : isImageGeneration
@@ -767,7 +853,16 @@ export class ChatGPTApi implements LLMApi {
             onTimeout: isImageGeneration
               ? () => abortOpenAIImageRequest(controller, requestTimeoutMs)
               : undefined,
-            operation: () => fetch(chatPath, chatPayload),
+            operation: () => {
+              if (
+                options.imageRequest?.isCurrent &&
+                !options.imageRequest.isCurrent()
+              ) {
+                controller.abort();
+                throw new DOMException("Cancelled", "AbortError");
+              }
+              return fetch(chatPath, chatPayload);
+            },
             consume: async (response) =>
               isImageGeneration
                 ? parseOpenAIImageResponsePayload({
@@ -780,6 +875,13 @@ export class ChatGPTApi implements LLMApi {
         const resJson = isImageGeneration
           ? parsedResponseBody
           : parsedResponseBody.payload;
+        if (isImageGeneration && res.status === 413)
+          throw new Error(
+            imageCopy(
+              "图片大小超过服务限制。请缩小图片或减少参考图后重试。",
+              "Images exceed the server limit. Resize them or use fewer references.",
+            ),
+          );
         if (isImageGeneration && (!res.ok || resJson?.error)) {
           throw new Error(
             getOpenAIImageErrorMessage({
@@ -849,7 +951,13 @@ export class ChatGPTApi implements LLMApi {
             "",
           );
         }
+        let preview: string | undefined;
         const message = await this.extractMessage(resJson, {
+          onThumbnail: isImageGeneration
+            ? (src) => {
+                preview = src;
+              }
+            : undefined,
           imageContentType:
             isImageGeneration && imageOutputFormat
               ? getOpenAIImageOutputContentType(imageOutputFormat)
@@ -861,7 +969,14 @@ export class ChatGPTApi implements LLMApi {
         ) {
           throw new Error(Locale.Error.RequestFailed());
         }
-        let metadata: OpenAIResponsesTraceMetadata | undefined;
+        if (isImageGeneration && controller.signal.aborted)
+          throw (
+            controller.signal.reason ??
+            new DOMException("Aborted", "AbortError")
+          );
+        let metadata: OpenAIResponsesTraceMetadata | undefined = preview
+          ? { imageThumbnail: preview }
+          : undefined;
         if (useResponses) {
           metadata = {
             openaiResponseId:

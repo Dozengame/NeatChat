@@ -1,0 +1,90 @@
+.actions,
+.preview footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+
+  button {
+    background: transparent;
+    color: inherit;
+    padding: 6px;
+    min-height: 36px;
+    min-width: 36px;
+    border: none;
+    border-radius: 8px;
+    font-size: 13px;
+    cursor: pointer;
+
+    &:hover {
+      background: var(--hover-color);
+    }
+
+    &:focus-visible {
+      outline: var(--focus-ring);
+      outline-offset: -2px;
+    }
+
+    &[aria-pressed="true"] {
+      color: var(--primary);
+    }
+
+    span {
+      font-size: 18px;
+    }
+  }
+}
+
+.preview {
+  padding: 20px;
+  border: var(--border-in-light);
+  border-radius: 16px;
+  background: var(--surface-elevated);
+  color: var(--black);
+  max-width: min(480px, calc(100% - 36px));
+  max-height: 82dvh;
+  width: 100%;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+
+  &::backdrop {
+    background: rgb(0 0 0 / 38%);
+  }
+
+  form,
+  label {
+    display: grid;
+    gap: 10px;
+    min-width: 0;
+    font-size: 14px;
+  }
+
+  input,
+  pre {
+    min-width: 0;
+    max-width: 100%;
+    border: var(--border-in-light);
+    border-radius: 8px;
+    box-sizing: border-box;
+    color: inherit;
+    padding: 10px;
+    background: var(--surface);
+    font: inherit;
+    white-space: pre-wrap;
+  }
+
+  footer {
+    justify-content: flex-end;
+
+    button[type="submit"] {
+      padding-inline: 12px;
+      background: var(--primary);
+      color: var(--white);
+
+      &:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+    }
+  }
+}

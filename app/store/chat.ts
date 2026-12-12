@@ -1,5 +1,6 @@
 // @ts-nocheck
 import {
+  getMessageImages,
   getMessageTextContent,
   trimTopic,
   getMessageTextContentWithoutThinking,
@@ -15,6 +16,16 @@ import {
   rawIndexedDBStorage,
 } from "@/app/utils/indexedDB-storage";
 import { nanoid } from "nanoid";
+import {
+  type ImageCreationState,
+  type ImageTurnOptions,
+  prepareImageTurn,
+  forkImageState,
+  imageTitle,
+  imageParameters,
+  imageCopy,
+  ImagePreparationError,
+} from "../utils/image-creation";
 import type { MultimodalContent } from "../client/types";
 import type { ClientApi } from "../client/api";
 import {
@@ -57,7 +68,7 @@ import {
   ModelConfig,
   useAppConfig,
 } from "./config";
-import { createEmptyMask, Mask } from "./mask";
+import { createEmptyMask, Mask, useMaskStore } from "./mask";
 import {
   executeMcpAction,
   getAllTools,
@@ -94,6 +105,7 @@ import {
   estimateHistoryMessage,
   hasClosedResponsesFunctionTrace,
   includeInHistory,
+  isToolRetryBlocked,
   getHistoryTurns,
   selectBudgetedTurns,
   summarySourceHash,
@@ -168,6 +180,9 @@ export interface ChatStat {
 }
 
 export interface ChatSession {
+  pinned?: boolean;
+  archived?: boolean;
+  imageCreation?: ImageCreationState;
   id: string;
   topic: string;
 
@@ -396,7 +411,7 @@ function getTitleMessages(session: ChatSession): ChatMessage[] {
   return messages;
 }
 
-async function getSummaryClient(session: ChatSession) {
+async function getSummaryClient(session: ChatSession, imageBrief = false) {
   const config = useAppConfig.getState();
   const access = useAccessStore.getState();
   const catalog = collectModelsWithDefaultModelAndPolicy(
@@ -422,6 +437,18 @@ async function getSummaryClient(session: ChatSession) {
         .map((m) => `${m.name}@${m.provider?.providerName}`),
     ),
   });
+  if (
+    imageBrief &&
+    (providerName !== ServiceProvider.OpenAI ||
+      !catalog.some(
+        (m) =>
+          m.available &&
+          m.name === model &&
+          m.provider?.providerName === providerName,
+      ) ||
+      isOpenAIImageGenerationModelConfig({ model, providerName }))
+  )
+    throw Error("No compatible planning model");
   const summaryConfig = {
     ...session.mask.modelConfig,
     model,
@@ -711,6 +738,41 @@ function resetMcpCache() {
   });
 }
 
+// Delete only generated originals owned by the removed messages. Wait until the
+// undo toast expires and check live forks and saved presets before recycling.
+export function releaseRemovedImages(removed: ChatMessage[]) {
+  if (typeof caches === "undefined") return;
+  const urls = new Set(
+    removed
+      .filter((m) => m.imageVersion)
+      .flatMap(getMessageImages)
+      .filter((url) => url.startsWith(location.origin + "/api/cache/")),
+  );
+  if (!urls.size) return;
+  setTimeout(async () => {
+    try {
+      const fileCache = await caches.open("chatgpt-next-web-file");
+      const retain = (messages: ChatMessage[]) => {
+        for (const message of messages) {
+          if (!urls.size) return;
+          for (const url of getMessageImages(message)) urls.delete(url);
+        }
+      };
+      const state = useChatStore.getState();
+      for (const s of state.sessions) {
+        retain(s.messages);
+        retain(s.mask.context);
+      }
+      if (state.temporarySession) retain(state.temporarySession.mask.context);
+      for (const mask of Object.values(useMaskStore.getState().masks))
+        retain(mask.context);
+      await Promise.all(Array.from(urls, (url) => fileCache.delete(url)));
+    } catch {
+      console.warn("[Images] Local cache cleanup unavailable");
+    }
+  }, 6000);
+}
+
 const DEFAULT_CHAT_STATE = {
   sessions: [] as ChatSession[],
   temporarySession: createEmptySession() as ChatSession | undefined,
@@ -724,6 +786,9 @@ function getSessionListSnapshot(session: ChatSession) {
   return {
     id: session.id,
     topic: session.topic,
+    pinned: session.pinned,
+    archived: session.archived,
+    lastImageVersion: session.messages.at(-1)?.imageVersion,
     lastUpdate: session.lastUpdate,
     messageCount: session.messages.length,
     avatar: session.mask.avatar,
@@ -934,7 +999,10 @@ export const useChatStore = createPersistStore(
       );
       const webSearchMode = recovery
         ? undefined
-        : getOpenAIWebSearchMode(searchInput);
+        : getOpenAIWebSearchMode(
+            searchInput,
+            useAppConfig.getState().webSearchMode,
+          );
       let functionTools;
       if (
         session.mask.plugin?.length &&
@@ -1138,6 +1206,7 @@ export const useChatStore = createPersistStore(
           ...msg,
           id: nanoid(), // 生成新的消息 ID
         }));
+        forkImageState(currentSession, newSession);
         newSession.mask = {
           ...currentSession.mask,
           modelConfig: {
@@ -1211,17 +1280,25 @@ export const useChatStore = createPersistStore(
       },
 
       nextSession(delta: number) {
-        const n = get().sessions.length;
-        if (n === 0) {
+        const { sessions, currentSessionIndex } = get();
+        const visible = sessions
+          .map((s, index) => ({ s, index }))
+          .filter(({ s }) => !s.archived)
+          .sort((a, b) => Number(!!b.s.pinned) - Number(!!a.s.pinned));
+        if (!visible.length) {
           get().newSession();
           return;
         }
-        const limit = (x: number) => (x + n) % n;
-        const i =
-          get().currentSessionIndex === TEMPORARY_SESSION_INDEX
-            ? 0
-            : get().currentSessionIndex;
-        get().selectSession(limit(i + delta));
+        const index = visible.findIndex(
+          (item) => item.index === currentSessionIndex,
+        );
+        const next =
+          index < 0
+            ? delta < 0
+              ? visible.length - 1
+              : 0
+            : (index + delta + visible.length) % visible.length;
+        get().selectSession(visible[next].index);
       },
 
       deleteSession(index: number) {
@@ -1234,6 +1311,10 @@ export const useChatStore = createPersistStore(
         const deletedSession = get().sessions.at(index);
 
         if (!deletedSession) return;
+        releaseRemovedImages(deletedSession.messages);
+        for (const message of deletedSession.messages)
+          if (message.streaming)
+            ChatControllerPool.stop(deletedSession.id, message.id);
 
         const sessions = get().sessions.slice();
         sessions.splice(index, 1);
@@ -1247,12 +1328,6 @@ export const useChatStore = createPersistStore(
         if (deletingLastSession) {
           nextIndex = TEMPORARY_SESSION_INDEX;
         }
-
-        // for undo delete action
-        const restoreState = {
-          currentSessionIndex: get().currentSessionIndex,
-          sessions: get().sessions.slice(),
-        };
 
         set(() => ({
           currentSessionIndex: nextIndex,
@@ -1270,7 +1345,15 @@ export const useChatStore = createPersistStore(
             text: Locale.Home.Revert,
             onClick() {
               set((state) => ({
-                ...restoreState,
+                sessions: state.sessions.some((s) => s.id === deletedSession.id)
+                  ? state.sessions
+                  : [
+                      ...state.sessions.slice(0, index),
+                      deletedSession,
+                      ...state.sessions.slice(index),
+                    ],
+                currentSessionIndex: Math.min(index, state.sessions.length),
+                temporarySession: undefined,
                 sessionListRevision: (state.sessionListRevision ?? 0) + 1,
                 messageProjectionRevision:
                   (state.messageProjectionRevision ?? 0) + 1,
@@ -1371,6 +1454,8 @@ export const useChatStore = createPersistStore(
           mcpClientIds?: string[];
           systemPrompt?: string;
           targetSession?: ChatSession;
+          retryOf?: string;
+          image?: ImageTurnOptions;
           openaiSearchInput?: string;
           grant?: McpGrant;
           pluginIds?: string[];
@@ -1380,6 +1465,42 @@ export const useChatStore = createPersistStore(
         const session =
           options?.targetSession ?? get().ensureCurrentSessionSaved();
         const modelConfig = { ...session.mask.modelConfig };
+        const retryIndex = options?.retryOf
+          ? session.messages.findIndex((m) => m.id === options.retryOf)
+          : session.messages.length;
+        if (retryIndex < (session.clearContextIndex ?? 0)) return;
+        if (
+          options?.retryOf &&
+          isToolRetryBlocked(session.messages, retryIndex)
+        ) {
+          showToast(Locale.Chat.Actions.RetryToolTraceBlocked);
+          return;
+        }
+        if (options?.image?.retry) {
+          const { model, providerName, parameters } = options.image.retry;
+          if (
+            model !== modelConfig.model ||
+            providerName !== modelConfig.providerName
+          ) {
+            showToast(
+              imageCopy(
+                "请先切换回生成此图的模型。",
+                "Select the original image model first.",
+              ),
+            );
+            return;
+          }
+          const locked = useAccessStore.getState().lockedFields ?? [];
+          for (const [key, value] of Object.entries(
+            imageParameters(parameters),
+          )) {
+            if (
+              !locked.includes(key) &&
+              !session.mask.modelConfigMeta?.[key]?.locked
+            )
+              modelConfig[key] = value;
+          }
+        }
         const contextBudget = getSessionContextBudget(session);
         const requestPluginIds = [
           ...(options?.pluginIds ?? session.mask.plugin ?? []),
@@ -1395,7 +1516,7 @@ export const useChatStore = createPersistStore(
         };
         const pendingRecoveryMessageIds = new Set(
           session.messages
-            .slice(session.clearContextIndex ?? 0)
+            .slice(session.clearContextIndex ?? 0, retryIndex)
             .filter((message) => message.openaiResponsesRecoveryPending)
             .map((message) => message.id),
         );
@@ -1408,9 +1529,10 @@ export const useChatStore = createPersistStore(
         });
 
         // MCP Response no need to fill template
-        let mContent: string | MultimodalContent[] = isMcpResponse
-          ? content
-          : fillTemplateWith(content, modelConfig);
+        let mContent: string | MultimodalContent[] =
+          isMcpResponse || isOpenAIImageGeneration
+            ? content
+            : fillTemplateWith(content, modelConfig);
 
         if (!isMcpResponse && attachImages && attachImages.length > 0) {
           mContent = [
@@ -1425,6 +1547,7 @@ export const useChatStore = createPersistStore(
         let userMessage: ChatMessage = createMessage({
           role: "user",
           content: mContent,
+          ...(options?.retryOf ? { retryOf: options.retryOf } : {}),
           isMcpResponse,
           ...(!isMcpResponse &&
           turn.openaiSearchInput !==
@@ -1435,6 +1558,7 @@ export const useChatStore = createPersistStore(
 
         const botMessage: ChatMessage = createMessage({
           role: "assistant",
+          replyTo: userMessage.id,
           content: isOpenAIImageGeneration
             ? getOpenAIImageGenerationProgressContent({
                 model: modelConfig.model,
@@ -1448,7 +1572,14 @@ export const useChatStore = createPersistStore(
 
         const promptSession = {
           ...session,
-          messages: session.messages.slice(),
+          messages: session.messages.slice(0, retryIndex),
+          ...(options?.retryOf
+            ? {
+                memoryPrompt: "",
+                memorySourceHash: undefined,
+                lastSummarizeIndex: 0,
+              }
+            : {}),
           mask: {
             ...session.mask,
             plugin: requestPluginIds,
@@ -1548,7 +1679,17 @@ export const useChatStore = createPersistStore(
             );
           if (!queued) return;
 
-          if (!userAborted) {
+          if (isOpenAIImageGeneration) {
+            botMessage.imageIssue = userAborted ? "cancelled" : "failed";
+            botMessage.content = userAborted
+              ? Locale.Chat.ImageGeneration.Progress.Cancelled
+              : error instanceof ImagePreparationError
+              ? error.message
+              : getPublicUpstreamErrorMessage({
+                  fallback: Locale.Chat.ImageGeneration.Failed,
+                  detail: error instanceof Error ? error.message : undefined,
+                });
+          } else if (!userAborted) {
             const detail = error instanceof Error ? error.message : undefined;
             const publicMessage = getPublicUpstreamErrorMessage({
               fallback: Locale.Error.RequestFailed(),
@@ -1560,8 +1701,6 @@ export const useChatStore = createPersistStore(
                 error: true,
                 message: publicMessage,
               });
-          } else if (isOpenAIImageGeneration) {
-            botMessage.content = Locale.Chat.ImageGeneration.Progress.Cancelled;
           }
           botMessage.streaming = false;
           userMessage.isError = !userAborted;
@@ -1604,17 +1743,92 @@ export const useChatStore = createPersistStore(
 
         // get recent messages after the visible messages are queued
         let recentMessages: ChatMessage[];
+        let imageRequest:
+          | { prompt: string; images: string[]; markup?: string }
+          | undefined;
+        const imageDestinationValid = (
+          live = findSummarySession(session.id),
+        ) => {
+          return (
+            !!live &&
+            live.contextBoundaryVersion ===
+              promptSession.contextBoundaryVersion &&
+            live.imageCreation === promptSession.imageCreation &&
+            live.messages.includes(botMessage) &&
+            live.messages.some((m) => m.id === userMessage.id) &&
+            (!botMessage.imageVersion?.parentVersionId ||
+              live.messages
+                .slice(live.clearContextIndex ?? 0)
+                .some(
+                  (m) =>
+                    m.id === botMessage.imageVersion?.parentVersionId &&
+                    getMessageImages(m)[0] === imageRequest?.images[0],
+                ))
+          );
+        };
         try {
-          recentMessages = await get().getMessagesWithMemory({
-            ...turn,
-            onMcpGrant: (grant: McpGrant) => {
-              turn.grant = grant;
-            },
-            recovering: openaiResponsesRecoveryPending,
-            session: promptSession,
-            pendingUserMessage: userMessage,
-            signal: preflightController.signal,
-          });
+          if (isOpenAIImageGeneration) {
+            const imageTurn = await prepareImageTurn({
+              session: promptSession,
+              content,
+              attachments: attachImages ?? [],
+              id: botMessage.id,
+              options: options?.image,
+              optimize:
+                useAppConfig.getState().imagePromptOptimization !== false,
+              signal: preflightController.signal,
+              planner: async () => {
+                const { api, config } = await getSummaryClient(
+                  promptSession,
+                  true,
+                );
+                return { llm: api.llm, config };
+              },
+              onPlanning: () => {
+                botMessage.content = imageCopy(
+                  "正在整理创作要求…",
+                  "Refining your image brief…",
+                );
+                notifyRequestMutation();
+              },
+            });
+            if (requestSettled) return;
+            if (!imageDestinationValid()) {
+              preflightController.abort();
+              return;
+            }
+            botMessage.imageVersion = imageTurn.version;
+            if (imageTurn.issue) {
+              requestSettled = true;
+              cleanupRequest();
+              botMessage.streaming = false;
+              botMessage.imageIssue = imageTurn.issue;
+              botMessage.content = imageTurn.notice;
+              botMessage.isError = true;
+              const saved = session.messages.find(
+                (m) => m.id === userMessage.id,
+              );
+              if (saved) saved.isError = true;
+              notifyRequestMutation();
+              return;
+            }
+            imageRequest = {
+              prompt: imageTurn.version.effectivePrompt,
+              images: imageTurn.references,
+              markup: imageTurn.version.markup,
+            };
+            recentMessages = [];
+          } else
+            recentMessages = await get().getMessagesWithMemory({
+              ...turn,
+              onMcpGrant: (grant: McpGrant) => {
+                turn.grant = grant;
+              },
+              recovering: openaiResponsesRecoveryPending,
+              session: promptSession,
+              pendingUserMessage: userMessage,
+              signal: preflightController.signal,
+            });
         } catch (error) {
           settleRequestFailure(error);
           console.error("[Chat] failed to prepare messages");
@@ -1641,6 +1855,10 @@ export const useChatStore = createPersistStore(
         try {
           const { getClientApi } = await import("../client/api");
           if (requestSettled || preflightController.signal.aborted) return;
+          if (imageRequest && !imageDestinationValid()) {
+            preflightController.abort();
+            return;
+          }
           if (isMcpResponse) {
             if (!canContinueMcp(findSummarySession(session.id), turn)) {
               settleRequestFailure(
@@ -1666,7 +1884,16 @@ export const useChatStore = createPersistStore(
           const request = api.llm.chat({
             messages: sendMessages,
             config: { ...modelConfig, stream: true },
-            allowTools: !openaiResponsesRecoveryPending,
+            ...(imageRequest
+              ? {
+                  imageRequest: {
+                    ...imageRequest,
+                    isCurrent: imageDestinationValid,
+                  },
+                }
+              : {}),
+            allowTools:
+              !isOpenAIImageGeneration && !openaiResponsesRecoveryPending,
             pluginIds: requestPluginIds,
             openaiSearchInput: turn.openaiSearchInput,
             openaiPurpose:
@@ -1747,6 +1974,30 @@ export const useChatStore = createPersistStore(
                 }
                 if (message || metadata?.openaiResponsesOutput?.length) {
                   botMessage.content = message;
+                  if (
+                    imageRequest &&
+                    botMessage.imageVersion &&
+                    getMessageImages(botMessage).length
+                  ) {
+                    const version = botMessage.imageVersion;
+                    if (metadata?.imageThumbnail)
+                      version.thumbnail = metadata.imageThumbnail;
+                    // Import or configuration reconciliation can replace the session
+                    // object while retaining this in-flight assistant message.
+                    get().updateTargetSession(session, (live) => {
+                      if (!imageDestinationValid(live)) return;
+                      live.imageCreation = {
+                        taskId: version.taskId,
+                        activeVersionId: botMessage.id,
+                        parameters: version.parameters,
+                      };
+                      if (
+                        live.topic === DEFAULT_TOPIC &&
+                        useAppConfig.getState().enableAutoGenerateTitle
+                      )
+                        live.topic = imageTitle(content);
+                    });
+                  }
                   applyResponseMetadata(metadata);
                   botMessage.date = new Date().toLocaleString();
                   if (
@@ -1782,6 +2033,42 @@ export const useChatStore = createPersistStore(
                 cleanupRequest();
                 flushChatPersistence();
               }
+            },
+            async onToolCheckpoint(metadata) {
+              const currentTurn = () => {
+                const live = findSummarySession(session.id);
+                return (
+                  !requestSettled &&
+                  live?.contextBoundaryVersion ===
+                    promptSession.contextBoundaryVersion &&
+                  (live?.clearContextIndex ?? 0) ===
+                    (promptSession.clearContextIndex ?? 0) &&
+                  live?.messages.includes(botMessage) &&
+                  live.messages.find(
+                    (m) => m.id === userMessage.id && m.role === "user",
+                  )
+                );
+              };
+              const origin = currentTurn();
+              if (
+                !origin ||
+                !get()._hasHydrated ||
+                !get().sessions.some((s) => s.id === session.id)
+              )
+                throw new Error(Locale.Chat.PersistenceFailed);
+              origin.toolRetryBlocked = true;
+              applyResponseMetadata(metadata);
+              streamUpdateCoalescer.cancel();
+              get().updateTargetSession(session, (live) => {
+                live.messages = live.messages.concat();
+              });
+              try {
+                await chatPersistStorage.flushNow(StoreKey.Chat);
+              } catch {
+                throw new Error(Locale.Chat.PersistenceFailed);
+              }
+              if (!currentTurn())
+                throw new Error(Locale.Chat.Actions.RetryToolTraceBlocked);
             },
             onBeforeTool(tool: ChatMessageTool) {
               if (requestSettled) return;
@@ -1866,7 +2153,12 @@ export const useChatStore = createPersistStore(
             },
           });
           void Promise.resolve(request).catch((error) => {
-            settleRequestFailure(error);
+            const signal = activeController?.signal;
+            const cancelled =
+              signal?.aborted &&
+              (!(signal.reason instanceof Error) ||
+                signal.reason.name === "AbortError");
+            settleRequestFailure(error, undefined, cancelled);
           });
         } catch (error) {
           settleRequestFailure(error);
@@ -2275,6 +2567,15 @@ export const useChatStore = createPersistStore(
             providerName: modelConfig.providerName,
           })
         ) {
+          if (refreshTitle) {
+            const first = session.messages
+              .slice(session.clearContextIndex ?? 0)
+              .find((m) => m.role === "user" && !m.isMcpResponse);
+            if (first)
+              get().updateTargetSession(session, (s) => {
+                s.topic = imageTitle(getMessageTextContent(first));
+              });
+          }
           return;
         }
 
@@ -2418,6 +2719,8 @@ export const useChatStore = createPersistStore(
         ChatControllerPool.stopAll();
         await chatPersistStorage.removeItem(StoreKey.Chat);
         await indexedDBStorage.clear();
+        if (typeof caches !== "undefined")
+          await caches.delete("chatgpt-next-web-file");
         localStorage.clear();
         location.reload();
       },
@@ -2558,11 +2861,12 @@ export const useChatStore = createPersistStore(
       };
       snapshot.sessions?.forEach(restore);
       if (snapshot.temporarySession) restore(snapshot.temporarySession);
-      return { ...currentState, ...snapshot };
+      return { ...currentState, ...snapshot, lastInput: "" };
     },
     partialize(state) {
       const {
         temporarySession,
+        lastInput,
         sessionListRevision,
         messageProjectionRevision,
         ...persistedState

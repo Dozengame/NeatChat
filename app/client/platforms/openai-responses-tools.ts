@@ -1,4 +1,5 @@
 import type {
+  ChatOptions,
   OpenAIResponsesContinuation,
   OpenAIResponsesTraceMetadata,
 } from "../types";
@@ -18,10 +19,8 @@ import {
 import type { ChatMessageTool } from "@/app/store";
 import type { FunctionToolItem } from "@/app/store/plugin";
 import { fetch as tauriFetch } from "@/app/utils/stream";
-import {
-  assertOpenAIRequestSize,
-  OpenAIRequestSizeError,
-} from "@/app/utils/openai-transport";
+import { OpenAIRequestSizeError } from "@/app/utils/openai-transport";
+import { serializeOpenAIResponsesBody } from "./openai-responses-body";
 import {
   getAccessRestrictedPublicErrorMessage,
   getPublicUpstreamErrorMessage,
@@ -81,6 +80,7 @@ type ToolCallbacks = {
     metadata?: OpenAIResponsesTraceMetadata,
   ) => void;
   onError?: (error: Error, metadata?: OpenAIResponsesTraceMetadata) => void;
+  onToolCheckpoint?: ChatOptions["onToolCheckpoint"];
   onBeforeTool?: (tool: ChatMessageTool) => void;
   onAfterTool?: (tool: ChatMessageTool) => void;
 };
@@ -676,6 +676,7 @@ export async function executeResponsesFunctionCalls(params: {
   tools?: ResponsesFunctionTool[];
   signal: AbortSignal;
   executedCalls: Map<string, CachedToolExecution>;
+  onToolResult?: () => Promise<void>;
   onBeforeTool?: ToolCallbacks["onBeforeTool"];
   onAfterTool?: ToolCallbacks["onAfterTool"];
 }) {
@@ -854,7 +855,10 @@ export async function executeResponsesFunctionCalls(params: {
   const settled = await Promise.all(
     calls.map(async (call) => {
       try {
-        return { output: await executeOne(call) } as const;
+        const output = await executeOne(call);
+        // A sibling can still be running when the user reloads the page.
+        await params.onToolResult?.();
+        return { output } as const;
       } catch (error) {
         return { error } as const;
       }
@@ -973,6 +977,28 @@ export async function runOpenAIResponsesToolLoop(params: {
           openaiResponsesRecoveryPending: true,
         }
       : undefined;
+  // Keep a complete, stateless replay even while a parallel batch is in
+  // flight. Placeholders belong only to storage, never to the live request.
+  const checkpoint = async () => {
+    if (!params.callbacks.onToolCheckpoint) return;
+    const results = activeCalls.map(
+      (call) =>
+        executedCalls.get(call.call_id)?.output ?? {
+          type: "function_call_output",
+          call_id: call.call_id,
+          output: toolErrorOutput(
+            "tool_outcome_unknown",
+            TOOL_OUTCOME_UNKNOWN_MESSAGE,
+          ),
+        },
+    );
+    await params.callbacks.onToolCheckpoint({
+      ...safeTraceMetadata(),
+      openaiResponsesOutput: [...trace, ...results],
+    });
+    if (params.controller.signal.aborted)
+      throw getAbortReason(params.controller.signal);
+  };
   const closeActiveCalls = (message: string, outcomeUnknown = false) => {
     if (activeCalls.length === 0) return;
     const outputCallIds = new Set(
@@ -1063,6 +1089,7 @@ export async function runOpenAIResponsesToolLoop(params: {
           openaiResponseId: round.id,
           openaiResponseStored: params.initialPayload.store === true,
           openaiResponsesOutput: trace,
+          ...(toolRounds ? { openaiResponsesRecoveryPending: false } : {}),
         };
         if (params.continuation) {
           metadata.openaiContinuation = finishOpenAIContinuation(
@@ -1096,6 +1123,8 @@ export async function runOpenAIResponsesToolLoop(params: {
       }
       nextUniqueCallIds.forEach((callId) => uniqueCallIds.add(callId));
 
+      // A failed checkpoint must stop dispatch before a possible external write.
+      if (params.callbacks.onToolCheckpoint) await checkpoint();
       const outputs = await executeResponsesFunctionCalls({
         calls: round.calls,
         tools: params.initialPayload.tools?.filter(
@@ -1104,6 +1133,9 @@ export async function runOpenAIResponsesToolLoop(params: {
         executors: params.executors,
         signal: params.controller.signal,
         executedCalls,
+        onToolResult: params.callbacks.onToolCheckpoint
+          ? checkpoint
+          : undefined,
         onBeforeTool: params.callbacks.onBeforeTool,
         onAfterTool: params.callbacks.onAfterTool,
       });
@@ -1164,8 +1196,11 @@ export async function sendOpenAIResponsesSseRound(params: {
 }) {
   if (params.controller.signal.aborted)
     throw getAbortReason(params.controller.signal);
-  const body = JSON.stringify(params.payload);
-  assertOpenAIRequestSize(body);
+  const body = await serializeOpenAIResponsesBody(
+    params.payload,
+    params.controller,
+    params.url,
+  );
   const collector = createResponsesRoundCollector();
   let response: Response | undefined;
   let visibleText = "";

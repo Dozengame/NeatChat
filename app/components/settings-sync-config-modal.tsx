@@ -12,7 +12,12 @@ export function SyncConfigModal(props: { onClose?: () => void }) {
   const syncStore = useSyncStore();
 
   return (
-    <div className="modal-mask">
+    <div
+      className="modal-mask"
+      role="dialog"
+      aria-modal="true"
+      aria-label={Locale.Settings.Sync.Config.Modal.Title}
+    >
       <Modal
         title={Locale.Settings.Sync.Config.Modal.Title}
         onClose={() => props.onClose?.()}
@@ -34,6 +39,7 @@ export function SyncConfigModal(props: { onClose?: () => void }) {
               subTitle={Locale.Settings.Sync.Config.SyncType.SubTitle}
             >
               <select
+                aria-label={Locale.Settings.Sync.Config.SyncType.Title}
                 value={syncStore.provider}
                 onChange={(e) => {
                   syncStore.update(
@@ -160,6 +166,7 @@ export function SyncConfigModal(props: { onClose?: () => void }) {
               </ListItem>
               <ListItem title={Locale.Settings.Sync.Config.UpStash.Password}>
                 <PasswordInput
+                  aria-label={Locale.Settings.Sync.Config.UpStash.Password}
                   value={syncStore.upstash.apiKey}
                   onChange={(e) => {
                     syncStore.update(

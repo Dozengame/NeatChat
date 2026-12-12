@@ -5,6 +5,11 @@ import { CUSTOM_INSTRUCTIONS_MAX_LENGTH } from "../utils/custom-instructions.cjs
 const isApp = !!getClientConfig()?.isApp;
 
 const cn = {
+  Startup: {
+    ConfigFailed: "暂时无法加载服务配置",
+    ConfigHint: "请检查网络连接后重试。已保存的会话仍保留在本机。",
+    Retry: "重试",
+  },
   WIP: "该功能仍在开发中……",
   Error: {
     Unauthorized: isApp
@@ -30,8 +35,8 @@ const cn = {
   },
   Auth: {
     Return: "返回",
-    Title: "需要密码",
-    Tips: "管理员开启了密码验证，请在下方填入访问码",
+    Title: "输入访问码",
+    Tips: "使用管理员提供的访问码进入 NeatChat。",
     Input: "在此处填写访问码",
     Confirm: "确认",
     Validating: "验证中…",
@@ -40,7 +45,7 @@ const cn = {
     Later: "稍后再说",
   },
   ChatItem: {
-    ChatItemCount: (count: number) => `${count} 条对话`,
+    ChatItemCount: (count: number) => `${count} 条消息`,
   },
   Chat: {
     PersistenceFailed: "会话保存失败，最近的更改可能会在刷新后丢失",
@@ -54,7 +59,7 @@ const cn = {
     },
     Actions: {
       ChatList: "查看消息列表",
-      CompressedHistory: "查看压缩后的历史 Prompt",
+      CompressedHistory: "查看对话摘要",
       Export: "导出聊天记录",
       Copy: "复制",
       Stop: "停止",
@@ -74,7 +79,7 @@ const cn = {
     },
     Commands: {
       new: "新建聊天",
-      newm: "从面具新建聊天",
+      newm: "从角色预设新建对话",
       next: "下一个聊天",
       prev: "上一个聊天",
       clear: "清除上下文",
@@ -86,23 +91,23 @@ const cn = {
       ToTop: "滚到最早",
       ToBottom: "滚到最新",
       Theme: {
-        auto: "自动主题",
+        auto: "跟随系统",
         light: "亮色模式",
         dark: "深色模式",
       },
       Prompt: "快捷指令",
-      Masks: "所有面具",
+      Masks: "所有角色预设",
       Clear: "清除上下文",
       Settings: "对话设置",
       UploadImage: "上传图片",
     },
     Rename: "重命名对话",
     Typing: "正在输入…",
-    EmptyTitle: "你好！想聊点什么？",
+    EmptyTitle: "今天想完成什么？",
     HomeMode: {
       Label: "新聊天模式",
       Chat: "聊天",
-      Image: "生图",
+      Image: "图片",
       Changed: (mode: string) => `已切换到${mode}模式`,
     },
     Input: (submitKey: string) => {
@@ -112,13 +117,13 @@ const cn = {
       }
       return inputHints;
     },
-    MobileInput: "输入消息...",
+    MobileInput: "输入消息或添加文件",
     Send: "发送",
     StartSpeak: "说话",
     StopSpeak: "停止",
     Config: {
       Reset: "清除记忆",
-      SaveAs: "存为面具",
+      SaveAs: "存为角色预设",
     },
     IsContext: "预设提示词",
     ShortcutKey: {
@@ -160,7 +165,7 @@ const cn = {
       AttachmentFull: "附件已满：最多 3 张图片、5 个文件",
       SessionTools: "会话工具",
       Session: "会话",
-      ModelsAndSettings: "模型和设置",
+      ModelsAndSettings: "管理当前对话",
       Close: "关闭对话工具",
       Open: "打开对话工具",
       MenuLabel: "对话工具菜单",
@@ -360,7 +365,7 @@ const cn = {
       ImageOptions: "图片选项",
       AvailableModels: "可选模型",
       Empty: "暂无可用模型",
-      ChatModelUnavailable: "暂无可用的 GPT-5.x 聊天模型",
+      ChatModelUnavailable: "当前没有可用的聊天模型",
       ImageModelUnavailable: "暂无可用的生图模型",
       ImageAttachmentsBlocked: "请先移除图片附件，再切换到不支持图片的模型",
       CompatibilityAdjusted: (model: string) =>
@@ -410,7 +415,7 @@ const cn = {
     },
   },
   Export: {
-    Title: "分享聊天记录",
+    Title: "导出聊天记录",
     Copy: "全部复制",
     Download: "下载文件",
     Share: "分享到 ShareGPT",
@@ -418,11 +423,11 @@ const cn = {
     MessageFromChatGPT: "ChatGPT",
     Format: {
       Title: "导出格式",
-      SubTitle: "可以导出 Markdown 文本或者 PNG 图片",
+      SubTitle: "Markdown 文本、PNG 长图或 JSON 数据",
     },
     IncludeContext: {
-      Title: "包含面具上下文",
-      SubTitle: "是否在消息中展示面具上下文",
+      Title: "附加预设提示词",
+      SubTitle: "可能包含私人信息。勾选后会追加到导出内容。",
     },
     Steps: {
       Select: "选取",
@@ -442,7 +447,7 @@ const cn = {
   Select: {
     Search: "搜索消息",
     All: "选取全部",
-    Latest: "最近几条",
+    Latest: "最近 4 条",
     Clear: "清除选中",
   },
   Memory: {
@@ -454,7 +459,7 @@ const cn = {
     ResetConfirm: "确认清空历史摘要？",
   },
   Home: {
-    NewChat: "新的聊天",
+    NewChat: "新对话",
     PrimarySection: "开始",
     ContentSection: "内容",
     LocalContent: {
@@ -467,7 +472,20 @@ const cn = {
   },
   Settings: {
     Title: "设置",
-    SubTitle: "所有设置选项",
+    SubTitle: "选择分类或搜索具体选项",
+    Find: "搜索设置",
+    FindEmpty: "未找到相关设置，请换个关键词。",
+    Navigate: "设置分类",
+    DefaultModel: "全局默认模型",
+    DefaultModelHint: "用于新对话和跟随全局设置的会话。",
+    ImagePromptOptimization: "优化图片描述",
+    ImagePromptHint: "生成前整理画面要求，保留你指定的文字和限制。",
+    WebSearch: "联网搜索",
+    WebSearchHint:
+      "仅适用于支持联网的模型。明确要求不联网或只使用附件时，本轮不会搜索。",
+    WebSearchModes: { auto: "自动判断", off: "关闭", on: "开启" },
+    Tools: "扩展工具",
+    ToolsHint: "管理外部工具连接和可用权限。",
     ShowPassword: "显示密码",
     Sections: {
       General: {
@@ -476,38 +494,38 @@ const cn = {
       },
       Chat: {
         Title: "对话体验",
-        Description: "控制聊天标题、预览气泡、Artifacts、代码阅读和会话工具。",
+        Description: "管理对话、搜索、生图、预览和快捷操作。",
       },
       Data: {
         Title: "数据",
-        Description: "云端同步、本地导入导出、面具和提示词。",
+        Description: "同步和备份数据，管理角色预设和提示词。",
       },
       Model: {
         Title: "模型",
-        Description: "访问密码、服务来源、模型参数和压缩设置。",
+        Description: "设置服务连接、默认模型和对话记忆。",
       },
       Advanced: {
         Title: "高级偏好",
-        Description: "重置和清除操作。",
+        Description: "管理扩展工具、重置偏好或清除本机数据。",
       },
     },
 
     Danger: {
       Reset: {
-        Title: "重置所有设置",
-        SubTitle: "重置所有设置项回默认值",
+        Title: "重置偏好设置",
+        SubTitle: "恢复默认偏好和模型设置，保留会话及连接凭据。",
         Action: "立即重置",
-        Confirm: "确认重置所有设置？",
+        Confirm: "恢复默认偏好和模型设置？已有会话将保留。",
       },
       Clear: {
-        Title: "清除所有数据",
-        SubTitle: "清除所有聊天、设置数据",
+        Title: "清除本机数据",
+        SubTitle: "清除本机的对话、预设和设置。不会删除云端备份。",
         Action: "立即清除",
-        Confirm: "确认清除所有聊天、设置数据？",
+        Confirm: "清除本机所有对话、预设和设置？此操作无法撤销。",
       },
     },
     Lang: {
-      Name: "Language", // ATTENTION: if you wanna add a new translation, please do not translate this value, leave it as `Language`
+      Name: "语言",
       FollowApp: "跟随应用语言",
       All: "所有语言",
     },
@@ -566,18 +584,31 @@ const cn = {
     Theme: "主题",
     TightBorder: "无边框模式",
     SendPreviewBubble: {
-      Title: "预览气泡",
-      SubTitle: "在预览气泡中预览 Markdown 内容",
+      Title: "发送前预览",
+      SubTitle: "输入时显示 Markdown 排版效果。",
     },
     AutoGenerateTitle: {
       Title: "自动生成标题",
       SubTitle: "根据对话内容生成合适的标题",
     },
     Sync: {
+      ClearAfterExport:
+        "请先确认已保存备份。确定清除本机所有数据吗？此操作无法撤销。",
+      ImportSuccess: "备份已合并到本机",
+      Busy: "正在同步…",
+      ExportFailed: "备份导出失败，原数据已保留",
+      ExportMissing: "备份中有图片缺少原件，相关图片可能无法继续编辑。",
+      ImportMissing: "已合并备份，部分图片缺少原件，请重新附加。",
+      LocalHint:
+        "本地备份会包含本机可用的图片原件，导入时将合并本机数据。云同步不额外上传缓存原件，换设备请使用本地备份。",
+      Exporting: "正在准备备份…",
+      Importing: "正在导入备份…",
+      Checked: "连接正常",
+      CheckFailed: "连接失败，请检查地址和凭据。",
       CloudState: "云端数据",
       NotSyncYet: "还没有进行过同步",
       Success: "同步成功",
-      Fail: "同步失败",
+      Fail: "同步未完成，请检查网络和服务配置。",
 
       Config: {
         Modal: {
@@ -590,7 +621,7 @@ const cn = {
         },
         Proxy: {
           Title: "启用代理",
-          SubTitle: "在浏览器中同步时，必须启用代理以避免跨域限制",
+          SubTitle: "浏览器无法直接访问同步服务时，可使用受信任的代理。",
         },
         ProxyUrl: {
           Title: "代理地址",
@@ -612,19 +643,19 @@ const cn = {
 
       LocalState: "本地数据",
       Overview: (overview: any) => {
-        return `${overview.chat} 次对话，${overview.message} 条消息，${overview.prompt} 条提示词，${overview.mask} 个面具`;
+        return `${overview.chat} 次对话，${overview.message} 条消息，${overview.prompt} 条提示词，${overview.mask} 个角色预设`;
       },
-      ImportFailed: "导入失败",
+      ImportFailed: "导入失败，请选择有效的备份文件。",
     },
 
     Mask: {
       Splash: {
-        Title: "面具启动页",
-        SubTitle: "新建聊天时，展示面具启动页",
+        Title: "新建对话时选择角色",
+        SubTitle: "新建时先显示角色预设，也可以直接开始对话。",
       },
       Builtin: {
-        Title: "隐藏内置面具",
-        SubTitle: "在所有面具列表中隐藏内置面具",
+        Title: "隐藏内置角色预设",
+        SubTitle: "角色列表只显示你创建或导入的预设。",
       },
     },
     Prompt: {
@@ -632,7 +663,38 @@ const cn = {
         Title: "禁用提示词自动补全",
         SubTitle: "在输入框开头输入 / 即可触发自动补全",
       },
-      List: "自定义提示词列表",
+      Name: "提示词名称",
+      Body: "提示词内容",
+      Draft: "草稿保存在本机，保存后才会出现在提示词库。",
+      Discard: "丢弃草稿",
+      Continue: "继续编辑草稿",
+      Save: "保存",
+      Hint: "用 {{主题}} 标记使用时要填写的内容。",
+      Preview: "预览提示词",
+      Insert: "插入输入框",
+      Favorite: "收藏",
+      Unfavorite: "取消收藏",
+      Removed: "已删除提示词",
+      Undo: "撤销",
+      Recommended: "按场景试用",
+      Scenarios: () => [
+        {
+          title: "写作",
+          content:
+            "将下面的内容改写为面向{{读者}}的{{文体}}，保留原意和数字。原文如下\n{{原文}}",
+        },
+        {
+          title: "分析",
+          content:
+            "根据以下材料分析{{问题}}，区分事实和推断，列出尚缺信息和下一步建议。\n{{材料}}",
+        },
+        {
+          title: "图片",
+          content:
+            "为{{用途}}创作一张{{比例}}的图片。主体是{{主体}}，采用{{风格}}，不要添加额外文字。",
+        },
+      ],
+      List: "提示词库",
       ListCount: (builtin: number, custom: number) =>
         `内置 ${builtin} 条，用户定义 ${custom} 条`,
       Edit: "编辑",
@@ -710,11 +772,11 @@ const cn = {
       },
       CustomEndpoint: {
         Title: "自定义接口",
-        SubTitle: "是否使用自定义 Azure 或 OpenAI 服务",
+        SubTitle: "使用自己配置的服务地址和密钥。",
       },
       Provider: {
-        Title: "模型服务商",
-        SubTitle: "切换不同的服务商",
+        Title: "编辑服务连接",
+        SubTitle: "选择要配置的服务商。要切换对话使用的服务，请选择对应模型。",
       },
       OpenAI: {
         ApiKey: {
@@ -1189,27 +1251,27 @@ const cn = {
         SubTitle: "值越大，回复越随机",
       },
     },
-    EnableModelSearch: "启用模型搜索",
-    EnableModelSearchSubTitle: "启用之后可以在选择模型时搜索过滤",
+    EnableModelSearch: "显示模型搜索框",
+    EnableModelSearchSubTitle: "在模型列表中显示搜索框。",
     EnableThemeChange: {
-      Title: "启用主题切换",
+      Title: "显示主题切换入口",
       SubTitle: "是否在对话框中显示主题切换按钮",
     },
     EnablePromptHints: {
-      Title: "启用快捷指令功能",
-      SubTitle: "开启后可通过 / 触发快捷指令功能，关闭后将完全禁用快捷指令",
+      Title: "输入 / 显示提示词",
+      SubTitle: "在空输入框中输入 / 可选择提示词。关闭后仍可从工具菜单访问。",
     },
     EnableClearContext: {
-      Title: "启用清除聊天",
-      SubTitle: "是否在对话框中显示清除聊天按钮",
+      Title: "显示清除上下文入口",
+      SubTitle: "从当前消息重新开始，之前的聊天记录仍然保留。",
     },
     EnablePlugins: {
       Title: "启用插件",
       SubTitle: "是否在对话框中显示插件按钮",
     },
     EnableShortcuts: {
-      Title: "启用快捷键",
-      SubTitle: "是否在对话框中显示快捷键按钮",
+      Title: "显示快捷键说明入口",
+      SubTitle: "在对话工具中查看快捷键，不影响键盘操作。",
     },
   },
   ImageActions: {
@@ -1269,6 +1331,10 @@ const cn = {
       headers ? `全屏表格：${headers}` : "全屏 Markdown 表格",
     ScrollableFormula: "块级公式，可横向滚动",
     HtmlPreview: "HTML 预览",
+    PreviewHint: "仅运行你信任的代码。预览在隔离环境中执行，无法加载外部资源。",
+    PreviewLoading: "正在加载预览…",
+    PreviewFailed: "未能加载预览。请检查代码和外部依赖。",
+    PreviewError: "代码运行出错，部分内容可能无法显示。",
     RunHtmlPreview: "运行 HTML 预览",
     Audio: "音频",
     Video: "视频",
@@ -1294,7 +1360,7 @@ const cn = {
     Acknowledge: "我知道了",
   },
   Store: {
-    DefaultTopic: "新的聊天",
+    DefaultTopic: "新对话",
     BotHello: "有什么可以帮你的吗",
     Error: "出错了，稍后重试吧",
     Prompt: {
@@ -1342,6 +1408,13 @@ const cn = {
       Title: "MCP 市场",
       SubTitle: (count: number) => `${count} 个服务器已配置`,
       Loading: "加载预设服务器列表...",
+      Denied: "仅管理员可以配置 MCP 服务。",
+      Disabled: "当前服务未启用 MCP。",
+      Disconnected: "状态更新失败，显示上次结果。",
+      Required: "请补齐必填项，并检查路径是否有效。",
+      Permissions: "保存前请核对服务来源和授权范围，只授予所需权限。",
+      Restarting: "正在重启服务…",
+      RestartConfirm: "重启可能中断正在执行的工具。继续重启所有服务？",
       NoServers: "没有可用的服务器",
       SearchPlaceholder: "搜索 MCP 服务器",
       ActionGroup: (name: string) => `${name} 操作`,
@@ -1382,9 +1455,9 @@ const cn = {
       },
       Errors: {
         LoadFailed: "加载预设服务器失败",
-        InitFailed: "加载初始状态失败",
+        InitFailed: "无法载入 MCP 配置，请检查连接后重试。",
         SaveFailed: "保存配置失败",
-        StartFailed: "启动服务器失败，请检查日志",
+        StartFailed: "启动失败，请检查服务配置和授权。",
         StopFailed: "停止服务器失败",
         ToolsLoadFailed: "加载工具失败",
         ConfigUpdateSuccess: "服务器配置更新成功",
@@ -1401,7 +1474,7 @@ const cn = {
     Name: "搜索",
     Page: {
       Title: "搜索聊天记录",
-      Search: "输入搜索关键词",
+      Search: "搜索标题、消息、文件名或图片描述",
       Recent: "最近聊天",
       NoResult: "没有找到结果",
       NoData: "没有数据",
@@ -1415,6 +1488,12 @@ const cn = {
   },
   Plugin: {
     Name: "插件",
+    Reenter: "定义已变更，请核对地址并重新填写凭据。",
+    Trust: "仅导入可信服务的定义。确认服务地址和工具用途后再填写凭据。",
+    Loading: "正在读取…",
+    LoadFailed: "无法读取插件定义，请检查地址和权限后重试。",
+    Saved: "已更新插件定义",
+    Hint: "编辑后移出焦点以验证并保存。",
     EnableWeb: "开启联网",
     Page: {
       Title: "插件",
@@ -1446,24 +1525,32 @@ const cn = {
       LocationBody: "Body",
     },
     EditModal: {
-      Title: (readonly: boolean) => `编辑插件 ${readonly ? "（只读）" : ""}`,
+      Title: (readonly: boolean) => `插件配置${readonly ? "（定义只读）" : ""}`,
       Download: "下载",
       Auth: "授权方式",
       Content: "OpenAPI Schema",
       Load: "从网页加载",
       Method: "方法",
       NoTools: "暂无可用方法",
-      Error: "格式错误",
+      Error: "插件定义无效。请检查 OpenAPI 格式后重试。",
     },
   },
   Mask: {
-    Name: "面具",
+    Name: "角色预设",
     Page: {
-      Title: "预设角色面具",
-      SubTitle: (count: number) => `${count} 个预设角色定义`,
-      Search: "搜索角色面具",
+      Title: "角色预设",
+      SubTitle: (count: number) => `${count} 个角色预设`,
+      Search: "搜索角色名称",
       Create: "新建",
-      NoResult: "没有找到面具",
+      Imported: (count: number) => `已导入 ${count} 个角色预设`,
+      Guide: "选择角色开启新对话，预设指令会一起生效。复制内置角色后即可修改。",
+      Category: "角色来源",
+      All: "全部",
+      Mine: "我的",
+      Builtin: "内置",
+      ExportMine: "导出全部自定义角色预设",
+      ImportError: "无法导入。请选择有效的角色预设 JSON 文件。",
+      NoResult: "没有匹配的角色预设",
     },
     Item: {
       Info: (count: number) => `包含 ${count} 条预设对话`,
@@ -1474,10 +1561,9 @@ const cn = {
       DeleteConfirm: "确认删除？",
     },
     EditModal: {
-      Title: (readonly: boolean) =>
-        `编辑预设面具 ${readonly ? "（只读）" : ""}`,
+      Title: (readonly: boolean) => `角色预设 ${readonly ? "（只读）" : ""}`,
       Download: "下载预设",
-      Clone: "克隆预设",
+      Clone: "复制为我的预设",
     },
     Config: {
       Avatar: "角色头像",
@@ -1492,16 +1578,16 @@ const cn = {
         SubTitle: "隐藏后预设对话不会出现在聊天界面",
       },
       Artifacts: {
-        Title: "启用Artifacts",
-        SubTitle: "启用之后可以直接渲染HTML页面",
+        Title: "显示 HTML 预览入口",
+        SubTitle: "点击运行后在隔离环境中预览网页，无法加载外部资源。",
       },
       CodeFold: {
         Title: "启用代码折叠",
-        SubTitle: "启用之后可以自动折叠/展开过长的代码块",
+        SubTitle: "较长的代码块默认收起，可手动展开。",
       },
       Share: {
-        Title: "分享此面具",
-        SubTitle: "生成此面具的直达链接",
+        Title: "分享角色预设",
+        SubTitle: "生成此角色预设的直达链接",
         Action: "复制链接",
       },
     },
@@ -1511,8 +1597,8 @@ const cn = {
     Skip: "直接开始",
     NotShow: "不再展示",
     ConfirmNoShow: "确认禁用？禁用后可以随时在设置中重新启用。",
-    Title: "挑选一个面具",
-    SubTitle: "现在开始，与面具背后的灵魂思维碰撞",
+    Title: "选择角色预设",
+    SubTitle: "使用预设开始新对话，或直接开始空白对话。",
     More: "查看全部",
     CodeBlockExpand: "展开完整代码块",
     Mermaid: {
