@@ -46,6 +46,17 @@ export function hasToolTrace(reply: ChatMessage) {
   );
 }
 
+export function getReplyForRetry(messages: ChatMessage[], index: number) {
+  const request = messages[index];
+  if (!request) return;
+  const next = messages[index + 1];
+  // A role edit must not detach an explicitly linked reply from its request.
+  return (
+    messages.find((message) => message.replyTo === request.id) ??
+    (next?.role === "assistant" && !next.replyTo ? next : undefined)
+  );
+}
+
 export function isToolRetryBlocked(
   messages: ChatMessage[],
   requestIndex: number,

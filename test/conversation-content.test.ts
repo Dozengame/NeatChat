@@ -91,6 +91,74 @@ test("empty or hidden tool rows never drop their preceding user request", () => 
   );
 });
 
+const geminiImage = {
+  data: "data:image/png;base64,U0VDUkVU",
+  type: "base64_image",
+  text: "",
+};
+
+test("Gemini images alone cannot be shared and Markdown only counts them", () => {
+  const single = JSON.stringify(geminiImage);
+  const legacy = JSON.stringify({
+    type: geminiImage.type,
+    data: geminiImage.data,
+  });
+  const messages = [
+    message("one", single),
+    message("two", ` ${legacy}\n${single} `),
+  ];
+  expect(shareText(messages)).toEqual([]);
+  const markdown = exportMarkdown("Project", messages);
+  expect(markdown).toContain(`[${copy.image(1)}]`);
+  expect(markdown).toContain(`[${copy.image(2)}]`);
+  expect(markdown).not.toMatch(/base64|U0VDUkVU/);
+  expect(
+    shareText([message("q", "draw"), ...messages]).map((m) => m.content),
+  ).toEqual(["draw", `[${copy.image(1)}]`, `[${copy.image(2)}]`]);
+  expect(JSON.parse(exportJson(messages)).messages[0].content).toBe(single);
+});
+
+test("mixed Gemini content keeps captions and surrounding text in order", () => {
+  const caption = '图示 { "shape": "circle" }\n说明';
+  const embedded = JSON.stringify({ ...geminiImage, text: caption }, null, 2);
+  const messages = [
+    message("mixed", `前文\n${embedded}\n后文${JSON.stringify(geminiImage)}`),
+    message("wrapped", `{"result":"${JSON.stringify(geminiImage)}"}`),
+    message("parts", [
+      { type: "text", text: embedded },
+      { type: "image_url", image_url: { url: "private" } },
+    ]),
+  ];
+  const expected = [
+    `前文\n${caption}\n后文\n[${copy.image(2)}]`,
+    `{"result":""}\n[${copy.image(1)}]`,
+    `${caption}\n[${copy.image(2)}]`,
+  ];
+  expect(shareText(messages).map((m) => m.content)).toEqual(expected);
+  const markdown = exportMarkdown("Project", messages);
+  for (const text of expected) expect(markdown).toContain(text);
+  expect(markdown).not.toMatch(/base64|U0VDUkVU|private/);
+  expect(findConversations([conversation(messages)], "U0VDUkVU")).toEqual([]);
+});
+
+test("plain text and JSON examples without an image remain verbatim", () => {
+  const examples = [
+    '  Explain "base64_image" and {braces}  ',
+    '{"type":"base64_image","text":"schema example"}',
+    '{"data":"base64_image","type":"text"}',
+  ];
+  const messages = examples.map((text, i) => message(String(i), text));
+  expect(shareText(messages).map((m) => m.content)).toEqual(examples);
+});
+
+test("an interrupted image envelope cannot leak the payload before the type tag", () => {
+  const messages = [message("cut", '{"data":"' + geminiImage.data)];
+  expect(exportMarkdown("Project", messages)).not.toMatch(
+    /U0VDUkVU|data:image/,
+  );
+  expect(shareText(messages)).toEqual([]);
+});
+
 test("search ranks titles first, anchors the latest hit, and omits hidden tool output", () => {
   const sessions = [
     conversation(

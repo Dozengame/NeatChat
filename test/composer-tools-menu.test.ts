@@ -70,6 +70,25 @@ describe("Composer 2.2 tools menu", () => {
     expect(source).toContain("onPromptSelect(prompt)");
   });
 
+  test("offers image mode only inside the tools menu for a switchable existing chat", () => {
+    const source = read("app/components/chat.tsx");
+    const tools = source.slice(
+      source.indexOf("function useChatActionsView("),
+      source.indexOf("export function ChatActions("),
+    );
+    expect(tools).toContain("{...props.imageModeAction}");
+    expect(source).toContain(
+      "!headerModelLocked && headerImageModels.length > 0",
+    );
+    expect(source).toMatch(
+      /const imageModeAction =\s*!showEmptyState && !isImageMode && canSwitchToImage[\s\S]*?baseImage[\s\S]*?ChatToolMenu\.ResumeImage[\s\S]*?ChatToolMenu\.CreateImage[\s\S]*?setShowChatActionMenu\(false\);\s*selectEmptyComposerMode\("image"\)/,
+    );
+    expect(source).toMatch(
+      /showChatActionMenu && \(\s*<ChatActions[\s\S]*?imageModeAction=\{imageModeAction\}/,
+    );
+    expect(source).not.toContain('t("继续改图", "Resume image")');
+  });
+
   test("announces attachment and model changes from one stable live region", () => {
     const source = read("app/components/chat.tsx");
 
@@ -114,6 +133,9 @@ describe("Composer 2.2 tools menu", () => {
 
       expect(locale).toContain("UploadImage:");
       expect(locale).toContain("UploadFile:");
+      expect(locale).toContain("CreateImage:");
+      expect(locale).toContain("ResumeImage:");
+      expect(locale).toContain("ImageModeDescription:");
       expect(locale).toContain("PromptLibrary:");
       expect(locale).toContain("PromptLibrarySearch:");
       expect(locale).toContain("PromptLibraryBack:");

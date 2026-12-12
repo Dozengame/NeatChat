@@ -23,6 +23,10 @@ export type ChatMessage = RequestMessage & {
   // Stays with the originating request if its tool reply is later removed.
   toolRetryBlocked?: boolean;
   imageIssue?: "clarify" | "review" | "optimize" | "failed" | "cancelled";
+  // Retrying a planning request must not become a generation if its reply is removed.
+  imagePlanOnly?: boolean;
+  // True after interruption, false after a manual edit, absent on legacy records.
+  imagePlaceholder?: boolean;
   streaming?: boolean;
   isError?: boolean;
   id: string;

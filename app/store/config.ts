@@ -381,6 +381,7 @@ export const useAppConfig = createPersistStore(
       }
       set({
         ...DEFAULT_CONFIG,
+        lastUpdateTime: Date.now(),
         customModels:
           snapshot?.legacy.customModels ?? DEFAULT_CONFIG.customModels,
         modelConfig,
