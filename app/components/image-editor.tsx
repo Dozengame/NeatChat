@@ -54,12 +54,27 @@ export function ImageEditor(props: EditorProps) {
 }
 
 function useImageEditorView(props: EditorProps) {
+  const viewportRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const [color, setColor] = useState("#FF0000");
   const [brushSize, setBrushSize] = useState(5);
-  const [selectedTool, setSelectedTool] = useState(DrawingTool.Brush);
+  const [drawingTool, setDrawingTool] = useState(DrawingTool.Brush);
+  const [zoomed, setZoomed] = useState(false);
+  const [panning, setPanning] = useState(false);
+  const panOrigin = useRef<Point>();
+  const selectedTool = panning ? undefined : drawingTool;
   const prevBrushSizeRef = useRef(5);
+  const selectTool = (tool: DrawingTool) => {
+    setPanning(false);
+    if (tool === DrawingTool.Eraser) {
+      if (drawingTool !== tool) prevBrushSizeRef.current = brushSize;
+      setBrushSize(20);
+    } else if (drawingTool === DrawingTool.Eraser) {
+      setBrushSize(prevBrushSizeRef.current);
+    }
+    setDrawingTool(tool);
+  };
   const [history, setHistory] = useState<Stroke[]>([]);
   const [redoStack, setRedoStack] = useState<Stroke[]>([]);
   const current = useRef<Stroke>();
@@ -77,6 +92,11 @@ function useImageEditorView(props: EditorProps) {
     image.onload = () => {
       canvas.width = image.naturalWidth;
       canvas.height = image.naturalHeight;
+      // Scale only the display. Strokes and exports stay in source pixels.
+      canvas.style.setProperty(
+        "--image-ratio",
+        String(canvas.width / canvas.height),
+      );
       original.current = image;
       canvas.style.backgroundImage =
         "url(" + JSON.stringify(props.imageUrl) + ")";
@@ -91,6 +111,13 @@ function useImageEditorView(props: EditorProps) {
       if (frame.current !== undefined) cancelAnimationFrame(frame.current);
     };
   }, [props.imageUrl]);
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!zoomed || !viewport) return;
+    viewport.scrollLeft = (viewport.scrollWidth - viewport.clientWidth) / 2;
+    viewport.scrollTop = (viewport.scrollHeight - viewport.clientHeight) / 2;
+  }, [zoomed]);
 
   // Keep one transparent layer and a compact stroke history. Only encode on save.
   const paint = (stroke: Stroke) => {
@@ -157,18 +184,33 @@ function useImageEditorView(props: EditorProps) {
     };
   };
   const startDrawing = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!ready || !e.isPrimary || e.button !== 0) return;
+    const viewport = viewportRef.current;
+    if (!ready || !viewport || !e.isPrimary || e.button !== 0) return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    if (panning) {
+      panOrigin.current = {
+        x: viewport.scrollLeft + e.clientX,
+        y: viewport.scrollTop + e.clientY,
+      };
+      return;
+    }
     current.current = {
-      tool: selectedTool,
+      tool: drawingTool,
       width: brushSize,
       color,
       points: [coords(e)],
     };
   };
   const draw = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!e.isPrimary) return;
+    const viewport = viewportRef.current;
+    if (panOrigin.current && viewport) {
+      viewport.scrollLeft = panOrigin.current.x - e.clientX;
+      viewport.scrollTop = panOrigin.current.y - e.clientY;
+      return;
+    }
     const stroke = current.current;
-    if (!stroke || !e.isPrimary) return;
+    if (!stroke) return;
     const point = coords(e);
     if (
       stroke.tool === DrawingTool.Brush ||
@@ -188,8 +230,10 @@ function useImageEditorView(props: EditorProps) {
       });
   };
   const endDrawing = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!event.isPrimary) return;
+    panOrigin.current = undefined;
     const stroke = current.current;
-    if (!stroke || !event.isPrimary) return;
+    if (!stroke) return;
     if (frame.current !== undefined) cancelAnimationFrame(frame.current);
     frame.current = undefined;
     current.current = undefined;
@@ -274,13 +318,17 @@ function useImageEditorView(props: EditorProps) {
     ctx.stroke();
   };
 
+  const zoomLabel = zoomed
+    ? Locale.ImageEditor.FitImage
+    : Locale.ImageEditor.ZoomIn;
   return (
-    <div className="modal-mask">
+    <div className={`modal-mask ${styles["editor-modal"]}`}>
       <Modal
         title={props.title ?? Locale.ImageEditor.Title}
         onClose={props.onClose}
         actions={[
           <IconButton
+            className={styles["editor-action"]}
             key="undo"
             icon={<ReturnIcon />}
             bordered
@@ -289,6 +337,7 @@ function useImageEditorView(props: EditorProps) {
             disabled={history.length === 0}
           />,
           <IconButton
+            className={styles["editor-action"]}
             key="redo"
             icon={<FlippedIcon icon={<ReturnIcon />} />}
             bordered
@@ -297,6 +346,7 @@ function useImageEditorView(props: EditorProps) {
             disabled={redoStack.length === 0}
           />,
           <IconButton
+            className={styles["editor-action"]}
             key="cancel"
             icon={<CancelIcon />}
             bordered
@@ -304,6 +354,7 @@ function useImageEditorView(props: EditorProps) {
             onClick={props.onClose}
           />,
           <IconButton
+            className={styles["editor-action"]}
             key="save"
             icon={<ConfirmIcon />}
             bordered
@@ -332,12 +383,7 @@ function useImageEditorView(props: EditorProps) {
                 type="button"
                 aria-label={Locale.ImageEditor.Brush}
                 aria-pressed={selectedTool === DrawingTool.Brush}
-                onClick={() => {
-                  if (selectedTool === DrawingTool.Eraser) {
-                    setBrushSize(prevBrushSizeRef.current);
-                  }
-                  setSelectedTool(DrawingTool.Brush);
-                }}
+                onClick={() => selectTool(DrawingTool.Brush)}
                 title={Locale.ImageEditor.Brush}
               >
                 ✏️
@@ -349,13 +395,7 @@ function useImageEditorView(props: EditorProps) {
                 type="button"
                 aria-label={Locale.ImageEditor.Eraser}
                 aria-pressed={selectedTool === DrawingTool.Eraser}
-                onClick={() => {
-                  if (selectedTool !== DrawingTool.Eraser) {
-                    prevBrushSizeRef.current = brushSize;
-                  }
-                  setSelectedTool(DrawingTool.Eraser);
-                  setBrushSize(20); // 设置为最粗的笔刷粗细
-                }}
+                onClick={() => selectTool(DrawingTool.Eraser)}
                 title={Locale.ImageEditor.Eraser}
               >
                 🧼
@@ -367,12 +407,7 @@ function useImageEditorView(props: EditorProps) {
                 type="button"
                 aria-label={Locale.ImageEditor.Line}
                 aria-pressed={selectedTool === DrawingTool.Line}
-                onClick={() => {
-                  if (selectedTool === DrawingTool.Eraser) {
-                    setBrushSize(prevBrushSizeRef.current);
-                  }
-                  setSelectedTool(DrawingTool.Line);
-                }}
+                onClick={() => selectTool(DrawingTool.Line)}
                 title={Locale.ImageEditor.Line}
               >
                 ⁄
@@ -384,12 +419,7 @@ function useImageEditorView(props: EditorProps) {
                 type="button"
                 aria-label={Locale.ImageEditor.Arrow}
                 aria-pressed={selectedTool === DrawingTool.Arrow}
-                onClick={() => {
-                  if (selectedTool === DrawingTool.Eraser) {
-                    setBrushSize(prevBrushSizeRef.current);
-                  }
-                  setSelectedTool(DrawingTool.Arrow);
-                }}
+                onClick={() => selectTool(DrawingTool.Arrow)}
                 title={Locale.ImageEditor.Arrow}
               >
                 →
@@ -403,12 +433,7 @@ function useImageEditorView(props: EditorProps) {
                 type="button"
                 aria-label={Locale.ImageEditor.Rectangle}
                 aria-pressed={selectedTool === DrawingTool.Rectangle}
-                onClick={() => {
-                  if (selectedTool === DrawingTool.Eraser) {
-                    setBrushSize(prevBrushSizeRef.current);
-                  }
-                  setSelectedTool(DrawingTool.Rectangle);
-                }}
+                onClick={() => selectTool(DrawingTool.Rectangle)}
                 title={Locale.ImageEditor.Rectangle}
               >
                 □
@@ -420,12 +445,7 @@ function useImageEditorView(props: EditorProps) {
                 type="button"
                 aria-label={Locale.ImageEditor.Circle}
                 aria-pressed={selectedTool === DrawingTool.Circle}
-                onClick={() => {
-                  if (selectedTool === DrawingTool.Eraser) {
-                    setBrushSize(prevBrushSizeRef.current);
-                  }
-                  setSelectedTool(DrawingTool.Circle);
-                }}
+                onClick={() => selectTool(DrawingTool.Circle)}
                 title={Locale.ImageEditor.Circle}
               >
                 ○
@@ -452,33 +472,65 @@ function useImageEditorView(props: EditorProps) {
               ))}
             </div>
 
-            <div
-              className={styles["brush-size-picker"]}
-              role="group"
-              aria-label={Locale.ImageEditor.BrushSize}
-            >
-              {BRUSH_SIZES.map((s) => (
+            <div className={styles["brush-and-view"]}>
+              <div
+                className={styles["brush-size-picker"]}
+                role="group"
+                aria-label={Locale.ImageEditor.BrushSize}
+              >
+                {BRUSH_SIZES.map((s) => (
+                  <button
+                    key={s}
+                    className={`${styles["size-option"]} ${
+                      brushSize === s ? styles["selected"] : ""
+                    }`}
+                    type="button"
+                    aria-label={Locale.ImageEditor.ChooseBrushSize(s)}
+                    aria-pressed={brushSize === s}
+                    onClick={() => setBrushSize(s)}
+                    style={
+                      {
+                        "--size-dot": `${s}px`,
+                      } as React.CSSProperties
+                    }
+                  >
+                    <div className={styles["size-dot"]} />
+                  </button>
+                ))}
+              </div>
+              <div className={styles["view-controls"]}>
                 <button
-                  key={s}
-                  className={`${styles["size-option"]} ${
-                    brushSize === s ? styles["selected"] : ""
-                  }`}
                   type="button"
-                  aria-label={Locale.ImageEditor.ChooseBrushSize(s)}
-                  aria-pressed={brushSize === s}
-                  onClick={() => setBrushSize(s)}
-                  style={
-                    {
-                      "--size-dot": `${s}px`,
-                    } as React.CSSProperties
-                  }
+                  className={styles["tool-option"]}
+                  disabled={!ready}
+                  title={zoomLabel}
+                  aria-label={zoomLabel}
+                  onClick={() => {
+                    setPanning(false);
+                    setZoomed(!zoomed);
+                  }}
                 >
-                  <div className={styles["size-dot"]} />
+                  {zoomed ? Locale.ImageEditor.Fit : "2×"}
                 </button>
-              ))}
+                <button
+                  type="button"
+                  className={styles["tool-option"]}
+                  disabled={!zoomed}
+                  aria-pressed={panning}
+                  title={Locale.ImageEditor.PanImage}
+                  aria-label={Locale.ImageEditor.PanImage}
+                  onClick={() => setPanning(!panning)}
+                >
+                  ✋
+                </button>
+              </div>
             </div>
           </div>
-          <div className={styles["canvas-container"]}>
+          <div
+            ref={viewportRef}
+            className={styles["canvas-container"]}
+            data-zoomed={zoomed}
+          >
             {failed && (
               <p role="alert">
                 {Locale.Chat.Attachments.Reader.ImageLoadFailed}
@@ -486,6 +538,7 @@ function useImageEditorView(props: EditorProps) {
             )}
             <canvas
               ref={canvasRef}
+              data-panning={panning}
               onPointerDown={startDrawing}
               onPointerMove={draw}
               onPointerUp={endDrawing}

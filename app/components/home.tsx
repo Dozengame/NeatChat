@@ -491,7 +491,7 @@ function useLoadData() {
   ]);
 }
 
-export function Home() {
+export function Home(props: { chatReady?: boolean; chatLoadFailed?: boolean }) {
   useSwitchTheme();
   useLoadData();
   useHtmlLang();
@@ -499,6 +499,23 @@ export function Home() {
   if (!useHasHydrated()) {
     return <Loading />;
   }
+
+  if (props.chatLoadFailed) {
+    return (
+      <main className={startupStyles.screen}>
+        <div role="alert">
+          <h1>{Locale.Startup.ChatFailed}</h1>
+          <p>{Locale.Startup.ChatHint}</p>
+        </div>
+        <IconButton
+          type="primary"
+          text={Locale.Startup.Retry}
+          onClick={() => location.reload()}
+        />
+      </main>
+    );
+  }
+  if (props.chatReady === false) return <Loading />;
 
   return (
     <ErrorBoundary>

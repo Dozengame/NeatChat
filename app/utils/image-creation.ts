@@ -39,6 +39,8 @@ export type ImageVersion = {
   parentVersionId?: string;
   originalPrompt: string;
   effectivePrompt: string;
+  // Keep explicit review intent across questions and failed planning attempts.
+  reviewPending?: boolean;
   brief?: ImageBrief;
   parameters: OpenAIImageGenerationConfig;
   model: string;
@@ -279,7 +281,28 @@ export type ImageTurnOptions = {
   review?: boolean;
   markup?: string;
   additionalRequest?: string;
+  replaceDescription?: boolean;
 };
+
+export function resolveImagePrompt(
+  input: string,
+  options?: ImageTurnOptions,
+): string {
+  const override = options?.promptOverride?.trim();
+  if (override) return override;
+  const details = options?.additionalRequest?.trim();
+  if (!details) return input;
+  // The composer recalls only the text before the first attached file.
+  // Keep every answer in that editable part and the file payload untouched.
+  const filesAt = input.search(ATTACHMENT_WIRE_HEADER_PATTERN);
+  const description = filesAt < 0 ? input : input.slice(0, filesAt);
+  const next =
+    options?.replaceDescription || !description.trim()
+      ? details
+      : description + "\n" + details;
+  if (filesAt < 0) return next;
+  return next + (filesAt === 0 ? "\n\n" : "") + input.slice(filesAt);
+}
 
 export class ImagePreparationError extends Error {}
 
@@ -334,9 +357,8 @@ export async function prepareImageTurn(params: {
         "Choose an image model that supports edits.",
       ),
     );
-  const originalPrompt = options?.additionalRequest
-    ? params.content + "\n" + options.additionalRequest
-    : params.content;
+  const originalPrompt = resolveImagePrompt(params.content, options);
+  const review = options?.review || options?.retry?.reviewPending;
   const markup = options?.markup ?? options?.retry?.markup;
   const edit = imageCopy(
     "仅按本轮要求修改图 1。保留未指定变化的主体、构图、光影和文字。",
@@ -363,30 +385,30 @@ export async function prepareImageTurn(params: {
     throw new ImagePreparationError(
       imageCopy("请为标注选择底图。", "Select the marked base image."),
     );
+  const pausePlanning = (issue: "clarify" | "optimize", notice: string) => {
+    if (review) version.reviewPending = true;
+    return { version, references, issue, notice };
+  };
   if (!originalPrompt.trim())
-    return {
-      version,
-      references,
-      issue: "clarify" as const,
-      notice: imageCopy(
-        "希望这张图做哪些调整？",
-        "What would you like to change?",
-      ),
-    };
+    return pausePlanning(
+      "clarify",
+      imageCopy("希望这张图做哪些调整？", "What would you like to change?"),
+    );
   if (options?.promptOverride?.trim()) {
-    version.effectivePrompt = options.promptOverride.trim();
-    version.brief = undefined;
-  } else if (
+    version.effectivePrompt = originalPrompt;
+    return { version, references };
+  }
+  if (
     options?.retry &&
-    !options.additionalRequest &&
+    !options.additionalRequest?.trim() &&
     !options.skipOptimization &&
-    !options.review
+    !review
   ) {
     version.effectivePrompt = options.retry.effectivePrompt;
     version.brief = options.retry.brief;
   } else if (
     !options?.skipOptimization &&
-    (options?.review ||
+    (review ||
       (params.optimize &&
         needsImagePlanning(originalPrompt, references.length)))
   ) {
@@ -403,39 +425,31 @@ export async function prepareImageTurn(params: {
       if (signal.aborted)
         throw signal.reason ?? new DOMException("Aborted", "AbortError");
       if ("question" in result)
-        return {
-          version,
-          references,
-          issue: "clarify" as const,
-          notice: result.question,
-        };
+        return pausePlanning("clarify", result.question);
       version.brief = result.brief;
       version.effectivePrompt = result.prompt;
-      if (options?.review)
-        return {
-          version,
-          references,
-          issue: "review" as const,
-          notice: result.prompt,
-        };
     } catch (error) {
       if (signal.aborted)
         throw signal.reason ?? new DOMException("Aborted", "AbortError");
-      return {
-        version,
-        references,
-        issue: "optimize" as const,
-        notice:
-          error instanceof Error &&
+      return pausePlanning(
+        "optimize",
+        error instanceof Error &&
           error.message === Locale.Error.OpenAIRequestTooLarge
-            ? error.message
-            : imageCopy(
-                "未能整理需求。可直接使用原描述，或重新整理。",
-                "Could not refine the prompt. Use the original or try again.",
-              ),
-      };
+          ? error.message
+          : imageCopy(
+              "未能整理需求。可直接使用原描述，或重新整理。",
+              "Could not refine the prompt. Use the original or try again.",
+            ),
+      );
     }
   }
 
+  if (review)
+    return {
+      version,
+      references,
+      issue: "review" as const,
+      notice: version.effectivePrompt,
+    };
   return { version, references };
 }

@@ -13,7 +13,17 @@ import { useAppConfig, DEFAULT_CONFIG } from "../app/store/config";
 import { useAccessStore } from "../app/store/access";
 import { ServiceProvider } from "../app/constant";
 import { type ChatOptions } from "../app/client/types";
-import { activeImage, getCreationImages } from "../app/utils/image-creation";
+import {
+  activeImage,
+  getCreationImages,
+  type ImageTurnOptions,
+  resolveImagePrompt,
+} from "../app/utils/image-creation";
+import { getMessageImages, getMessageTextContent } from "../app/utils";
+import {
+  ATTACHMENT_WIRE_HEADER_PATTERN,
+  formatAttachmentForPrompt,
+} from "../app/utils/attachment-wire";
 import {
   setContextBoundary,
   removeChatMessage,
@@ -43,6 +53,20 @@ let nextPlan = JSON.stringify(plannerOutput);
 const store = () => useChatStore.getState();
 const send = (text: string, images?: string[]) =>
   store().onUserInput(text, images);
+function retryLastImage(options: ImageTurnOptions = {}) {
+  const [user, reply] = store().currentSession().messages.slice(-2);
+  const retry = reply.imageVersion!;
+  return store().onUserInput(
+    retry.originalPrompt,
+    getMessageImages(user),
+    false,
+    {
+      retryOf: user.id,
+      openaiSearchInput: user.openaiSearchInput ?? retry.originalPrompt,
+      image: { retry, ...options },
+    },
+  );
+}
 const chat = jest.fn(async (options: ChatOptions) => {
   sent.push(options);
   const result = options.imageRequest
@@ -173,6 +197,185 @@ test("clarifications and missing exact text stop before image generation; user c
   });
   expect(sent.at(-1)?.imageRequest?.prompt).toBe("海报标题为「夏日限定」");
 });
+test("edited text takes precedence over details and plain input stays intact", () => {
+  expect(resolveImagePrompt("  cat  ")).toBe("  cat  ");
+  expect(
+    resolveImagePrompt("cat", {
+      promptOverride: "  bear  ",
+      additionalRequest: "white",
+    }),
+  ).toBe("bear");
+  expect(
+    resolveImagePrompt("cat", {
+      promptOverride: " ",
+      additionalRequest: "white",
+    }),
+  ).toBe("cat\nwhite");
+});
+test("a recalled description edited during clarification replaces the full draft without bypassing review", async () => {
+  const s = store().currentSession();
+  s.mask.modelConfig.historyMessageCount = 0;
+  nextPlan = JSON.stringify({ question: "什么颜色？" });
+  await store().onUserInput("猫", [], false, { image: { review: true } });
+  nextPlan = JSON.stringify({ question: "什么风格？" });
+  await retryLastImage({ additionalRequest: "白色" });
+  const recalled = getMessageTextContent(s.messages.at(-2)!);
+  expect(recalled).toBe("猫\n白色");
+  const replacement = recalled + "\n摄影";
+  nextPlan = JSON.stringify(plannerOutput);
+  await retryLastImage({
+    additionalRequest: replacement,
+    replaceDescription: true,
+  });
+  expect(generated).toBe(0);
+  expect(s.messages.at(-2)?.content).toBe(replacement);
+  expect(s.messages.at(-1)?.imageIssue).toBe("review");
+  expect(
+    JSON.parse(getMessageTextContent(sent.at(-1)!.messages[1])).request,
+  ).toBe(replacement);
+});
+test("recalling a clarification preserves preceding answers and the original attached file", async () => {
+  const file = formatAttachmentForPrompt({
+    name: "brief.txt",
+    type: "text/plain",
+    size: 11,
+    content: "summer copy",
+  });
+  expect(resolveImagePrompt(file, { additionalRequest: "海报" })).toBe(
+    "海报\n\n" + file,
+  );
+  nextPlan = JSON.stringify({ question: "什么颜色？" });
+  await store().onUserInput("海报\n\n" + file, [], false, {
+    image: { review: true },
+    openaiSearchInput: "海报",
+  });
+  nextPlan = JSON.stringify({ question: "什么风格？" });
+  await retryLastImage({ additionalRequest: "蓝色" });
+  const user = store().currentSession().messages.at(-2)!;
+  const recalled =
+    user.openaiSearchInput ??
+    getMessageTextContent(user).split(ATTACHMENT_WIRE_HEADER_PATTERN, 1)[0];
+  expect(recalled).toBe("海报\n蓝色");
+  const description = recalled + "\n摄影";
+  nextPlan = JSON.stringify(plannerOutput);
+  await retryLastImage({
+    additionalRequest: description,
+    replaceDescription: true,
+  });
+  const expected = description + "\n\n" + file;
+  expect(store().currentSession().messages.at(-2)?.content).toBe(expected);
+  expect(
+    JSON.parse(getMessageTextContent(sent.at(-1)!.messages[1])).request,
+  ).toBe(expected);
+  expect(generated).toBe(0);
+});
+test("manual refinement waits through repeated simple answers even with history off", async () => {
+  const s = store().currentSession();
+  s.mask.modelConfig.historyMessageCount = 0;
+  nextPlan = JSON.stringify({ question: "什么颜色？" });
+  await store().onUserInput("猫", [], false, { image: { review: true } });
+  expect(s.messages.at(-1)?.imageIssue).toBe("clarify");
+  // Resume with only the saved messages, as after a reload.
+  s.messages = JSON.parse(JSON.stringify(s.messages));
+  nextPlan = JSON.stringify({ question: "什么风格？" });
+  await retryLastImage({ additionalRequest: "白色" });
+  expect(s.messages.at(-1)?.imageIssue).toBe("clarify");
+  nextPlan = JSON.stringify(plannerOutput);
+  await retryLastImage({ additionalRequest: "摄影" });
+  const descriptions = ["猫", "猫\n白色", "猫\n白色\n摄影"];
+  expect(
+    s.messages.filter((m) => m.role === "user").map((m) => m.content),
+  ).toEqual(descriptions);
+  expect(s.messages[4].openaiSearchInput).toBeUndefined();
+  expect(s.messages.at(-1)).toMatchObject({
+    imageIssue: "review",
+    imageVersion: { originalPrompt: descriptions[2] },
+  });
+  expect(generated).toBe(0);
+  expect(
+    sent.map((r) => JSON.parse(getMessageTextContent(r.messages[1])).request),
+  ).toEqual(descriptions);
+  await retryLastImage();
+  expect(sent).toHaveLength(4);
+  expect(sent[3].imageRequest?.prompt).toBe(plannerOutput.prompt);
+  expect(generated).toBe(1);
+});
+test.each([true, false])(
+  "a planned poster answer follows the original review choice (%s)",
+  async (review) => {
+    nextPlan = JSON.stringify({ question: "海报标题是什么？" });
+    await store().onUserInput("猫咪海报", [], false, { image: { review } });
+    nextPlan = JSON.stringify(plannerOutput);
+    await retryLastImage({ additionalRequest: "「夏日限定」" });
+    expect(generated).toBe(review ? 0 : 1);
+    if (review) {
+      expect(store().currentSession().messages.at(-1)?.imageIssue).toBe(
+        "review",
+      );
+      await retryLastImage();
+    }
+    expect(sent).toHaveLength(3);
+    expect(sent[2].imageRequest?.prompt).toBe(plannerOutput.prompt);
+    expect(sent[2].messages[0].content).toBe("猫咪海报\n「夏日限定」");
+  },
+);
+test("manual poster refinement preserves its base and references when a failed plan falls back to the original", async () => {
+  await send("cat");
+  const s = store().currentSession();
+  const reference = "data:image/png;base64,reference";
+  nextPlan = JSON.stringify({ question: "哪个标题？" });
+  await store().onUserInput("海报", [reference], false, {
+    image: { review: true },
+  });
+  nextPlan = "invalid";
+  await retryLastImage({ additionalRequest: "标题为「夏日限定」" });
+  expect(s.messages.at(-1)?.imageIssue).toBe("optimize");
+  const prompt = "海报\n标题为「夏日限定」";
+  expect(s.messages[4].content).toEqual([
+    { type: "text", text: prompt },
+    { type: "image_url", image_url: { url: reference } },
+  ]);
+  expect(s.messages[3].imageVersion?.originalPrompt).toBe("海报");
+  await retryLastImage({ skipOptimization: true });
+  expect(s.messages.at(-1)).toMatchObject({
+    imageIssue: "review",
+    imageVersion: { originalPrompt: prompt, parentVersionId: s.messages[1].id },
+  });
+  expect(generated).toBe(1);
+  await retryLastImage();
+  expect(generated).toBe(2);
+  expect(sent.at(-1)?.imageRequest).toMatchObject({
+    prompt: s.messages[7].content,
+    images: ["data:image/png;base64,picture1", reference],
+  });
+});
+test.each([true, false])(
+  "image-only clarification appends the first description once (review %s)",
+  async (review) => {
+    const reference = "data:image/png;base64,reference";
+    await store().onUserInput("", [reference], false, { image: { review } });
+    const s = store().currentSession();
+    expect(s.messages[1].imageIssue).toBe("clarify");
+    expect(sent).toHaveLength(0);
+    await retryLastImage({ additionalRequest: "换成白色" });
+    expect(s.messages[2].content).toEqual([
+      { type: "text", text: "换成白色" },
+      { type: "image_url", image_url: { url: reference } },
+    ]);
+    expect(s.messages[3].imageVersion?.originalPrompt).toBe("换成白色");
+    expect(sent).toHaveLength(1);
+    if (review) {
+      expect(s.messages[3].imageIssue).toBe("review");
+      expect(generated).toBe(0);
+      await retryLastImage({ promptOverride: "改成红色" });
+    }
+    expect(generated).toBe(1);
+    expect(sent.at(-1)?.imageRequest).toMatchObject({
+      prompt: review ? "改成红色" : "换成白色",
+      images: [reference],
+    });
+  },
+);
 test("preview waits for user and edited prompt bypasses a second model pass", async () => {
   await store().onUserInput("海报", [], false, { image: { review: true } });
   const s = store().currentSession();
@@ -180,9 +383,55 @@ test("preview waits for user and edited prompt bypasses a second model pass", as
   expect(generated).toBe(0);
   await store().onUserInput("海报", [], false, {
     retryOf: s.messages[0].id,
-    image: { retry: s.messages[1].imageVersion, promptOverride: "new wording" },
+    openaiSearchInput: "海报",
+    image: {
+      retry: s.messages[1].imageVersion,
+      promptOverride: "  new wording  ",
+    },
   });
+  expect(s.messages[0].content).toBe("海报");
+  expect(s.messages[1].imageVersion?.effectivePrompt).toBe(
+    plannerOutput.prompt,
+  );
+  expect(s.messages[2].content).toBe("new wording");
+  expect(s.messages[2].openaiSearchInput).toBeUndefined();
+  expect(s.messages[3].imageVersion).toMatchObject({
+    originalPrompt: "new wording",
+    effectivePrompt: "new wording",
+  });
+  expect(sent).toHaveLength(2);
   expect(sent[1].imageRequest?.prompt).toBe("new wording");
+  expect(sent[1].messages[0].content).toBe("new wording");
+});
+test("edits to an existing version keep its original base and attachments on later retries", async () => {
+  await send("a cup");
+  const reference = "data:image/png;base64,reference";
+  await send("match the reference", [reference]);
+  const s = store().currentSession();
+  const source = s.messages[3].imageVersion!;
+  const edited = "two leaves\nno lettering";
+  await store().onUserInput(source.originalPrompt, [reference], false, {
+    retryOf: s.messages[2].id,
+    image: { retry: source, promptOverride: edited },
+  });
+  const version = s.messages[5].imageVersion!;
+  expect(s.messages[4].content).toEqual([
+    { type: "text", text: edited },
+    { type: "image_url", image_url: { url: reference } },
+  ]);
+  expect(version.parentVersionId).toBe(s.messages[1].id);
+  expect(version.originalPrompt).toBe(edited);
+  expect(source.originalPrompt).toBe("match the reference");
+  await store().onUserInput(version.originalPrompt, [reference], false, {
+    retryOf: s.messages[4].id,
+    image: { retry: version },
+  });
+  for (const request of sent.slice(-2)) {
+    expect(request.imageRequest).toMatchObject({
+      prompt: edited,
+      images: ["data:image/png;base64,picture1", reference],
+    });
+  }
 });
 test("disabled optimization and errors leave the prior image active", async () => {
   useAppConfig.setState({ imagePromptOptimization: false });

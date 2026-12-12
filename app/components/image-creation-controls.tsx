@@ -241,11 +241,13 @@ export function ImageResultActions(props: {
   const src = getMessageImages(message)[0];
   const version = message.imageVersion;
   const edit = async () => {
-    const prompt = await showPrompt(
-      t("编辑描述并生成新版本", "Edit prompt and generate a version"),
-      version?.effectivePrompt,
-      8,
+    const title = t(
+      "编辑描述并生成新版本",
+      "Edit prompt and generate a version",
     );
+    const prompt = await showPrompt(title, version?.effectivePrompt, 8, {
+      ariaLabel: title,
+    });
     if (prompt.trim()) onRetry({ promptOverride: prompt });
   };
   const clarify = async () => {

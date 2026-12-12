@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { ImageEditor } from "../app/components/image-editor";
 import Locale from "../app/locales";
 
@@ -74,14 +74,137 @@ jest.mock("../app/icons/min.svg", () => {
 
 describe("ImageEditor context", () => {
   beforeEach(() => {
-    jest
-      .spyOn(HTMLCanvasElement.prototype, "getContext")
-      .mockReturnValue(null);
+    jest.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   });
 
   afterEach(() => {
     jest.restoreAllMocks();
   });
+
+  test.each([
+    { markupOnly: true, height: 1254, displayHeight: 300 },
+    { markupOnly: false, height: 836, displayHeight: 200 },
+  ])(
+    "maps fitted and zoomed strokes to source pixels (markupOnly=$markupOnly)",
+    ({ markupOnly, height, displayHeight }) => {
+      const image = document.createElement("img");
+      Object.defineProperties(image, {
+        naturalWidth: { value: 1254 },
+        naturalHeight: { value: height },
+      });
+      jest.spyOn(window, "Image").mockImplementation(() => image);
+      const ctx = {
+        save: jest.fn(),
+        restore: jest.fn(),
+        beginPath: jest.fn(),
+        moveTo: jest.fn(),
+        lineTo: jest.fn(),
+        stroke: jest.fn(),
+        clearRect: jest.fn(),
+        drawImage: jest.fn(),
+      };
+      jest
+        .mocked(HTMLCanvasElement.prototype.getContext)
+        .mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+      const encode = jest
+        .spyOn(HTMLCanvasElement.prototype, "toDataURL")
+        .mockReturnValue("data:image/png;base64,result");
+      const onSave = jest.fn();
+      const { container } = render(
+        <ImageEditor
+          imageUrl="data:image/png;base64,test"
+          markupOnly={markupOnly}
+          onClose={jest.fn()}
+          onSave={onSave}
+        />,
+      );
+      fireEvent.load(image);
+      const canvas = container.querySelector("canvas")!;
+      const viewport = canvas.parentElement!;
+      Object.defineProperties(viewport, {
+        clientWidth: { value: 300 },
+        clientHeight: { value: displayHeight },
+        scrollWidth: { value: 600 },
+        scrollHeight: { value: displayHeight * 2 },
+      });
+      canvas.setPointerCapture = jest.fn();
+      const rect = canvas.getBoundingClientRect();
+      jest.spyOn(canvas, "getBoundingClientRect").mockReturnValue(rect);
+      const drag = (x: number, y: number, dx: number, dy: number) => {
+        const point = (type: string, clientX: number, clientY: number) => {
+          fireEvent(
+            canvas,
+            Object.assign(
+              new MouseEvent(type, { bubbles: true, clientX, clientY }),
+              { isPrimary: true, pointerId: 1, pointerType: "touch" },
+            ),
+          );
+        };
+        point("pointerdown", x, y);
+        point("pointermove", x + dx, y + dy);
+        point("pointerup", x + dx, y + dy);
+      };
+      const zoom = screen.getByRole("button", {
+        name: Locale.ImageEditor.ZoomIn,
+      });
+      const pan = screen.getByRole("button", {
+        name: Locale.ImageEditor.PanImage,
+      });
+      expect(pan).toBeDisabled();
+      Object.assign(rect, {
+        left: 30,
+        top: 50,
+        width: 300,
+        height: displayHeight,
+      });
+      drag(130, 150, 100, 50);
+      expect(ctx.moveTo).toHaveBeenLastCalledWith(418, 418);
+      expect(ctx.lineTo).toHaveBeenLastCalledWith(836, 627);
+
+      ctx.stroke.mockClear();
+      fireEvent.click(zoom);
+      expect(viewport.scrollLeft).toBe(150);
+      expect(viewport.scrollTop).toBe(displayHeight / 2);
+      fireEvent.click(pan);
+      drag(100, 120, 40, -10);
+      expect(viewport.scrollLeft).toBe(110);
+      expect(viewport.scrollTop).toBe(displayHeight / 2 + 10);
+      expect(ctx.stroke).not.toHaveBeenCalled();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: Locale.ImageEditor.Brush }),
+      );
+      expect(pan).toHaveAttribute("aria-pressed", "false");
+      Object.assign(rect, {
+        left: 30 - viewport.scrollLeft,
+        top: 50 - viewport.scrollTop,
+        width: 600,
+        height: displayHeight * 2,
+      });
+      drag(rect.left + 300, rect.top + 200, 100, 100);
+      expect(ctx.moveTo).toHaveBeenLastCalledWith(627, 418);
+      expect(ctx.lineTo).toHaveBeenLastCalledWith(836, 627);
+
+      fireEvent.click(zoom);
+      expect(pan).toBeDisabled();
+      fireEvent.click(screen.getByText(Locale.ImageEditor.Undo));
+      expect(ctx.moveTo).toHaveBeenLastCalledWith(418, 418);
+      fireEvent.click(screen.getByText(Locale.ImageEditor.Redo));
+      expect(ctx.moveTo).toHaveBeenLastCalledWith(627, 418);
+      expect(canvas).toMatchObject({ width: 1254, height });
+      fireEvent.click(screen.getByText(Locale.UI.Confirm));
+      expect(ctx.drawImage.mock.calls).toEqual(
+        markupOnly
+          ? [[canvas, 0, 0]]
+          : [
+              [image, 0, 0],
+              [canvas, 0, 0],
+            ],
+      );
+      expect(encode.mock.contexts[0]).toMatchObject({ width: 1254, height });
+      expect(onSave).toHaveBeenCalledWith("data:image/png;base64,result");
+    },
+  );
 
   test("uses a contextual title when the image edit entry provides one", () => {
     render(
