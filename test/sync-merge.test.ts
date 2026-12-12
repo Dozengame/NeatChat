@@ -66,6 +66,48 @@ function chatSession(id: string, lastUpdate: number, messageIds: string[]) {
 }
 
 describe("sync state merge", () => {
+  test("remote clear markers invalidate earlier local summaries after sync", () => {
+    const local = {
+      ...chatSession("s", 100, ["a", "b"]),
+      memoryPrompt: "old",
+      lastSummarizeIndex: 2,
+    };
+    const remote = {
+      ...chatSession("s", 200, ["a", "b", "c"]),
+      clearContextIndex: 2,
+    };
+    const wrap = (session: ReturnType<typeof chatSession>) => ({
+      [StoreKey.Chat]: { sessions: [session], currentSessionIndex: 0 },
+    });
+    const result = mergeAppState(wrap(local) as any, wrap(remote) as any)[
+      StoreKey.Chat
+    ].sessions[0];
+    expect(result).toMatchObject({
+      clearContextIndex: 2,
+      memoryPrompt: "",
+      lastSummarizeIndex: 0,
+    });
+    expect(
+      result.messages.slice(result.clearContextIndex).map((m) => m.id),
+    ).toEqual(["c"]);
+  });
+  test("inserting an older remote message cannot reveal cleared history", () => {
+    const local = {
+      ...chatSession("s", 200, ["old", "after"]),
+      clearContextIndex: 1,
+    };
+    const remote = chatSession("s", 100, ["remote", "remote"]);
+    const wrap = (session: ReturnType<typeof chatSession>) => ({
+      [StoreKey.Chat]: { sessions: [session], currentSessionIndex: 0 },
+    });
+    const result = mergeAppState(wrap(local) as any, wrap(remote) as any)[
+      StoreKey.Chat
+    ].sessions[0];
+    expect(
+      result.messages.slice(result.clearContextIndex).map((m) => m.id),
+    ).toEqual(["after"]);
+    expect(result.clearContextIndex).toBe(2);
+  });
   test("restores a legacy zero history count without inheriting a newer device's budget preference", () => {
     const local = {
       [StoreKey.Config]: {

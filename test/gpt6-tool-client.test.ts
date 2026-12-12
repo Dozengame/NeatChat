@@ -30,6 +30,10 @@ jest.mock("@/app/store", () => ({
 jest.mock("../app/client/header-loader", () => ({
   getHeadersAsync: jest.fn(async () => ({})),
 }));
+jest.mock("../app/client/api", () => ({ getClientApi: jest.fn() }));
+jest.mock("../app/mcp/actions", () => ({
+  isMcpEnabled: jest.fn(async () => false),
+}));
 jest.mock("../app/client/platforms/openai-responses-tools", () => ({
   ...jest.requireActual("../app/client/platforms/openai-responses-tools"),
   sendOpenAIResponsesSseRound: jest.fn(),
@@ -40,6 +44,8 @@ jest.mock("../app/utils/stream", () => ({
 }));
 
 import { ChatGPTApi } from "../app/client/platforms/openai";
+import { getClientApi } from "../app/client/api";
+import { useChatStore, createMessage } from "../app/store/chat";
 import {
   createResponsesRoundCollector,
   sendOpenAIResponsesSseRound,
@@ -76,6 +82,100 @@ const completedOutput = {
   content: [{ type: "output_text", text: "Saved" }],
 };
 
+test.each(["completed", "incomplete", "blank", "abort", "changed-result"])(
+  "only a completed output_text-only response releases the original recovery (%s)",
+  async (scenario) => {
+    sendRound.mockReset();
+    mockGetAsTools.mockReset().mockReturnValue([[], {}]);
+    useAppConfig.setState({
+      ...DEFAULT_CONFIG,
+      enableAutoGenerateTitle: false,
+      modelConfig: {
+        ...DEFAULT_CONFIG.modelConfig,
+        model: "gpt-6.3-astra",
+        sendMemory: false,
+      },
+    });
+    useAccessStore.setState({
+      useCustomConfig: false,
+      hideUserApiKey: true,
+      lockedFields: [],
+      serverConfigSnapshot: undefined,
+    });
+    useChatStore.setState({
+      sessions: [],
+      currentSessionIndex: -1,
+      temporarySession: undefined,
+    });
+    const session = useChatStore.getState().ensureCurrentSessionSaved();
+    const result = {
+      type: "function_call_output",
+      call_id: functionCall.call_id,
+      output: "saved-once",
+    };
+    const pending = createMessage({
+      id: "pending",
+      role: "assistant",
+      isError: true,
+      openaiResponsesRecoveryPending: true,
+      openaiResponsesOutput: [functionCall, result],
+    });
+    session.messages = [
+      createMessage({ id: "question", content: "save", isError: true }),
+      pending,
+    ];
+    const client = new ChatGPTApi();
+    const chat = jest.spyOn(client, "chat");
+    (getClientApi as jest.Mock).mockReturnValue({ llm: client });
+    sendRound.mockImplementationOnce(async ({ controller }) => {
+      const collector = createResponsesRoundCollector();
+      collector.consume({
+        type:
+          scenario === "incomplete"
+            ? "response.incomplete"
+            : "response.completed",
+        response: {
+          id: "resp_text",
+          status: scenario === "incomplete" ? "incomplete" : "completed",
+          output_text: scenario === "blank" ? "  " : "Saved",
+        },
+      });
+      if (scenario === "abort") controller.abort();
+      if (scenario === "changed-result") result.output = "changed during sync";
+      return collector.complete();
+    });
+    await useChatStore.getState().onUserInput("Continue");
+    await chat.mock.results[0].value;
+    expect(JSON.stringify(sendRound.mock.calls[0][0].payload.input)).toContain(
+      "saved-once",
+    );
+    expect(sendRound.mock.calls[0][0].payload.tools).toBeUndefined();
+    expect(pending.openaiResponsesRecoveryPending).toBe(
+      scenario !== "completed",
+    );
+    if (scenario !== "completed") return;
+    expect(session.messages.at(-1)).toMatchObject({
+      content: "Saved",
+      openaiResponseId: "resp_text",
+      openaiResponsesOutput: [],
+      streaming: false,
+    });
+    sendRound.mockResolvedValueOnce({
+      id: "next",
+      output: [completedOutput],
+      calls: [],
+      text: "Saved",
+    });
+    await useChatStore
+      .getState()
+      .onUserInput("Search the web for today's news");
+    await chat.mock.results[1].value;
+    expect(sendRound.mock.calls[1][0].payload.tools).toEqual([
+      { type: "web_search" },
+    ]);
+  },
+);
+
 describe.each([
   "gpt-5.6-terra",
   "gpt-6-astra",
@@ -85,6 +185,7 @@ describe.each([
   "gpt-6.1-terra",
   "gpt-6.2-astra",
   "gpt-6.2-sol",
+  "gpt-6.3-astra",
 ])(
   "%s client function tools, recovery, and non-streaming request boundaries",
   (model) => {
@@ -96,9 +197,9 @@ describe.each([
       stream: true,
       reasoningEffort: "medium" as const,
       reasoningContext:
-        model === "gpt-6.1-terra" || model.startsWith("gpt-6.2-")
-          ? ("auto" as const)
-          : ("all_turns" as const),
+        model === "gpt-6.1-sol" || model === "gpt-5.6-terra"
+          ? ("all_turns" as const)
+          : ("auto" as const),
       promptCacheMode: "disabled" as const,
     });
 
@@ -380,7 +481,7 @@ describe.each([
 
         const recovery = sendRound.mock.calls[2][0].payload;
         expect(recovery.previous_response_id).toBeUndefined();
-        if (model.startsWith("gpt-6.2-")) {
+        if (model.startsWith("gpt-6.2-") || model === "gpt-6.3-astra") {
           // Recovery disables function declarations after an interrupted call.
           // An edited tool prefix uses the closed outcome as ordinary history.
           expect(JSON.stringify(recovery.input)).toContain("saved-once");

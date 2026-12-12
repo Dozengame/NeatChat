@@ -27,8 +27,16 @@ export {
   type ChatMessage,
   type ChatMessageTool,
 } from "./chat-types";
-import { ChatControllerPool } from "../client/controller";
-import { showToast } from "../components/ui-lib-actions";
+import {
+  ChatControllerPool,
+  recoverInterruptedStreams,
+} from "../client/controller";
+import {
+  showConfirm,
+  showModal,
+  showToast,
+} from "../components/ui-lib-actions";
+import { deepClone } from "../utils/clone";
 import {
   DEFAULT_INPUT_TEMPLATE,
   DEFAULT_MODELS,
@@ -43,6 +51,7 @@ import Locale, { getLang } from "../locales";
 import { prettyObject } from "../utils/format";
 import { createPersistStore } from "../utils/store";
 import { estimateTokenLength } from "../utils/token";
+import { ATTACHMENT_WIRE_HEADER_PATTERN } from "../utils/attachment-wire";
 import {
   getEnabledCustomInstructions,
   ModelConfig,
@@ -63,21 +72,22 @@ import {
 } from "../mcp/display";
 import { registerChatStore } from "./chat-state-link";
 import {
-  canReuseOpenAIResponsesHistory,
+  restoreOpenAIReasoningContext,
+  getOpenAIWebSearchMode,
   getOpenAIResponsesModelCapabilities,
-  isGpt62Model,
   isOpenAIResponsesAdvancedModelConfig,
-  isOpenAIResponsesReasoningContextSupported,
-  shouldEnableOpenAIResponsesWebSearch,
-  shouldRequireOpenAIResponsesWebSearch,
 } from "../utils/openai-responses";
 import {
+  createOpenAIHistoryMeter,
+  openAIHistoryScope,
   selectOpenAIAllTurnsHistory,
-  selectRecentHistoryTurns,
+  OpenAIResponsesFixedInputContextLimitError,
+  OpenAIResponsesRecoveryContextLimitError,
 } from "../utils/openai-history";
 import {
   estimateOpenAIContextTokens,
   getEffectiveOpenAIInputBudget,
+  historyModePreference,
   resolveOpenAIContextBudget,
 } from "../utils/context-budget";
 import {
@@ -85,7 +95,7 @@ import {
   hasClosedResponsesFunctionTrace,
   includeInHistory,
   getHistoryTurns,
-  planRollingHistory,
+  selectBudgetedTurns,
   summarySourceHash,
 } from "../utils/rolling-history";
 export { hasClosedResponsesFunctionTrace } from "../utils/rolling-history";
@@ -99,7 +109,10 @@ import { resolveSummaryRequestConfig } from "../utils/summary-request";
 import { useAccessStore } from "./access";
 import { collectModelsWithDefaultModelAndPolicy } from "../utils/model";
 import { getPublicUpstreamErrorMessage } from "../utils/public-error";
-import { migrateLegacyBuiltinMask } from "../masks/migration";
+import {
+  migrateLegacyBuiltinMask,
+  stripRetiredBuiltinContext,
+} from "../masks/migration";
 
 const localStorage = safeLocalStorage();
 const chatPersistStorage = createTrailingThrottledJSONStorage<any>(
@@ -166,6 +179,8 @@ export interface ChatSession {
   lastSummarizeIndex: number;
   memorySourceHash?: string;
   clearContextIndex?: number;
+  contextBoundaryVersion?: number;
+  deletedClearedMessageIds?: string[];
 
   mask: Mask;
 }
@@ -221,17 +236,44 @@ function createSession(mask?: Mask): ChatSession {
     const config = useAppConfig.getState();
     const globalModelConfig = config.modelConfig;
 
-    session.mask = {
-      ...mask,
-      modelConfig: {
-        ...globalModelConfig,
-        ...mask.modelConfig,
-      },
-      modelConfigMeta: {
-        ...(config.modelConfigMeta ?? {}),
-        ...(mask.modelConfigMeta ?? {}),
-      },
+    const local = mask.modelConfig;
+    const modelConfig = { ...globalModelConfig, ...local };
+    const modelConfigMeta = {
+      ...config.modelConfigMeta,
+      ...mask.modelConfigMeta,
     };
+    // A projected global preference belongs to its original field. Never
+    // attach it to an independently chosen value from a saved preset.
+    if (local.reasoningContext !== undefined)
+      modelConfig.preferredReasoningContext = local.preferredReasoningContext;
+    if (local.reasoningMode !== undefined)
+      modelConfig.preferredReasoningMode = local.preferredReasoningMode;
+    if (local.reasoningEffort !== undefined)
+      modelConfig.preferredReasoningEffort = local.preferredReasoningEffort;
+    if (!mask.syncGlobalConfig) {
+      const preference = historyModePreference(local, mask.modelConfigMeta);
+      if (preference) {
+        modelConfig.historyMode = preference;
+        modelConfigMeta.historyMode = mask.modelConfigMeta?.historyMode;
+      }
+      // Old independent masks have values but no field provenance. Let
+      // configuration reconciliation infer their origin on the next load.
+      for (const field of [
+        "historyMessageCount",
+        "reasoningEffort",
+        "reasoningMode",
+        "reasoningContext",
+      ] as const) {
+        if (
+          local[field] !== undefined &&
+          !mask.modelConfigMeta?.[field] &&
+          !modelConfigMeta[field]?.locked
+        )
+          delete modelConfigMeta[field];
+      }
+    }
+    session.mask = { ...mask, modelConfig, modelConfigMeta };
+    restoreOpenAIReasoningContext(session.mask.modelConfig);
     session.topic = mask.name;
   }
 
@@ -253,7 +295,17 @@ function getSessionContextBudget(session: ChatSession) {
   );
 }
 
-function getSummaryCursor(session: ChatSession, requireCoverage = false) {
+function getRequestInputLimit(config: ModelConfig, budget: number) {
+  if (budget) return budget;
+  if (isOpenAIResponsesAdvancedModelConfig(config))
+    return getOpenAIResponsesModelCapabilities(config.model)?.maxInputTokens;
+}
+
+function getSummaryCursor(
+  session: ChatSession,
+  requireCoverage = false,
+  continuingMcp = false,
+) {
   const clear = session.clearContextIndex ?? 0;
   const end = session.lastSummarizeIndex;
   if (!session.memoryPrompt || end <= clear || end > session.messages.length)
@@ -261,6 +313,19 @@ function getSummaryCursor(session: ChatSession, requireCoverage = false) {
   // Older releases sometimes advanced to the end after summarizing only a
   // suffix. Rebuild token-mode history from the available transcript.
   if (requireCoverage && !session.memorySourceHash) return clear;
+  // Old summary cursors could point between an MCP call and its result.
+  if (
+    session.messages[end]?.isMcpResponse ||
+    (continuingMcp && end === session.messages.length)
+  )
+    return clear;
+  // Older clients could summarize over another model's pending tool result.
+  if (
+    session.messages
+      .slice(clear, end)
+      .some((m) => m.streaming || m.openaiResponsesRecoveryPending)
+  )
+    return clear;
   if (
     session.memorySourceHash &&
     session.memorySourceHash !== summarySourceHash(session.messages, clear, end)
@@ -280,8 +345,55 @@ function toSummaryMessage(msg: ChatMessage): ChatMessage {
         ]
           .filter(Boolean)
           .join("\n\n")
-      : msg.content;
-  return { id: msg.id, role: msg.role, content, date: msg.date };
+      : getMessageTextContent(msg);
+  return {
+    id: msg.id,
+    role: msg.isMcpResponse ? "assistant" : msg.role,
+    content,
+    date: msg.date,
+  };
+}
+
+function getTitleMessages(session: ChatSession): ChatMessage[] {
+  // A title can use a different provider. Never send raw tools or attachments
+  // simply to name a conversation, even when the summary is disabled.
+  const messages: ChatMessage[] = [];
+  const clear = session.clearContextIndex ?? 0;
+  const count = Math.min(
+    4,
+    Math.max(1, session.mask.modelConfig.historyMessageCount),
+  );
+  for (
+    let i = session.messages.length - 1;
+    i >= clear && messages.length < count;
+    i--
+  ) {
+    const msg = session.messages[i];
+    if (
+      msg.isError ||
+      msg.streaming ||
+      msg.isMcpResponse ||
+      msg.role === "system"
+    )
+      continue;
+    const text =
+      msg.role === "user"
+        ? getMessageTextContent(msg).split(ATTACHMENT_WIRE_HEADER_PATTERN, 1)[0]
+        : getMessageTextContentWithoutThinking(msg);
+    if (
+      !text.trim() ||
+      text.includes("```json:mcp") ||
+      text.includes("data:image/")
+    )
+      continue;
+    messages.unshift({
+      id: msg.id,
+      role: msg.role,
+      date: "",
+      content: text.slice(0, 512),
+    });
+  }
+  return messages;
 }
 
 async function getSummaryClient(session: ChatSession) {
@@ -293,35 +405,33 @@ async function getSummaryClient(session: ChatSession) {
     access.defaultModel,
     access.allowedModels,
   );
-  const { model, providerName, reasoningEffort, max_output_tokens } =
-    resolveSummaryRequestConfig({
-      targetModelConfig: session.mask.modelConfig,
-      fallbackModelConfig: config.modelConfig,
-      publicConfig: config.serverConfigSnapshot,
-      availableModelRefs: new Set(
-        catalog
-          .filter((m) => m.available)
-          .map((m) => `${m.name}@${m.provider?.providerName}`),
-      ),
-    });
+  const {
+    model,
+    providerName,
+    reasoningEffort,
+    max_output_tokens,
+    reasoningMode,
+    reasoningContext,
+  } = resolveSummaryRequestConfig({
+    targetModelConfig: session.mask.modelConfig,
+    fallbackModelConfig: config.modelConfig,
+    publicConfig: config.serverConfigSnapshot,
+    availableModelRefs: new Set(
+      catalog
+        .filter((m) => m.available)
+        .map((m) => `${m.name}@${m.provider?.providerName}`),
+    ),
+  });
   const summaryConfig = {
     ...session.mask.modelConfig,
     model,
     providerName,
     reasoningEffort,
     max_output_tokens,
+    reasoningMode: reasoningMode ?? session.mask.modelConfig.reasoningMode,
+    reasoningContext:
+      reasoningContext ?? session.mask.modelConfig.reasoningContext,
   };
-  // A summary is a new request: its inherited context mode must be supported
-  // by the summary model, without changing the conversation's own preference.
-  if (
-    isOpenAIResponsesAdvancedModelConfig(summaryConfig) &&
-    !isOpenAIResponsesReasoningContextSupported(
-      model,
-      summaryConfig.reasoningContext,
-    )
-  ) {
-    summaryConfig.reasoningContext = "auto";
-  }
   const { getClientApi } = await import("../client/api");
   return {
     api: getClientApi(providerName as ServiceProvider),
@@ -388,54 +498,128 @@ function fillTemplateWith(
   return output;
 }
 
-// 添加一个缓存变量来存储MCP状态和系统提示
+type McpGrant = {
+  key: string;
+  prompt: string;
+  tools: Map<string, Set<string>>;
+};
+
+type ChatTurn = {
+  mcpClientIds?: string[];
+  pluginIds: string[];
+  systemPrompt?: string;
+  openaiSearchInput: string;
+  grant?: McpGrant;
+  mcp?: {
+    model: string;
+    providerName: string;
+    clearIndex: number;
+    contextBoundaryVersion?: number;
+    messages: ChatMessage[];
+  };
+};
+
+class ChatContextBudgetError extends Error {
+  constructor() {
+    super(Locale.Error.ContextBudgetExceeded);
+  }
+}
+
+// Keep a tool result local when its original destination or grant has changed.
+// The user may be looking at another chat. Reveal plain text only on request.
+function offerLocalMcpResult(result: string, sent = false, overBudget = false) {
+  const prompt = sent
+    ? Locale.Mcp.Chat.ResultContinuationFailed
+    : Locale.Mcp.Chat.ResultNotForwarded;
+  const message = overBudget
+    ? `${Locale.Error.ContextBudgetExceeded}\n\n${prompt}`
+    : prompt;
+  void showConfirm(message).then((view) => {
+    if (view)
+      showModal({ title: Locale.Mcp.Chat.LocalResult, children: result });
+  });
+}
+
+function mcpTurnMessage({
+  id,
+  role,
+  date,
+  content,
+  isMcpResponse,
+}: ChatMessage): ChatMessage {
+  return {
+    id,
+    role,
+    date,
+    content: typeof content === "string" ? content : deepClone(content),
+    isMcpResponse,
+  };
+}
+
+function canContinueMcp(session: ChatSession | undefined, turn: ChatTurn) {
+  const { mcp, grant } = turn;
+  if (
+    !session ||
+    !mcp ||
+    !grant ||
+    !mcpCache.enabled ||
+    mcpCache.grants.get(grant.key) !== grant ||
+    turn.pluginIds.some((id) => !session.mask.plugin?.includes(id)) ||
+    session.mask.modelConfig.model !== mcp.model ||
+    session.mask.modelConfig.providerName !== mcp.providerName ||
+    session.contextBoundaryVersion !== mcp.contextBoundaryVersion ||
+    (session.clearContextIndex ?? 0) !== mcp.clearIndex
+  )
+    return false;
+  const start = session.messages.length - mcp.messages.length;
+  return (
+    start >= mcp.clearIndex &&
+    mcp.messages.every((original, index) => {
+      const current = session.messages[start + index];
+      return (
+        current.id === original.id &&
+        current.role === original.role &&
+        !!current.isMcpResponse === !!original.isMcpResponse &&
+        (current.content === original.content ||
+          (Array.isArray(original.content) &&
+            JSON.stringify(current.content) ===
+              JSON.stringify(original.content)))
+      );
+    })
+  );
+}
+
 let mcpCache: {
   enabled: boolean | null;
   initialized: boolean;
   retryAfter: number;
-  systemPrompt: string;
-  systemPromptLoaded: boolean;
-  scopedSystemPrompts: Record<string, string>;
+  grants: Map<string, McpGrant>;
 } = {
   enabled: null,
   initialized: false,
   retryAfter: 0,
-  systemPrompt: "",
-  systemPromptLoaded: false,
-  scopedSystemPrompts: {},
+  grants: new Map(),
 };
 
 // 修改getMcpSystemPrompt函数，只包含活跃状态的工具
 async function getMcpSystemPrompt(
   forceRefresh = false,
   clientIds?: string[],
-): Promise<string> {
-  const scopedClientIds = clientIds?.filter(Boolean).sort() ?? [];
-  const scopedKey = scopedClientIds.join(",");
-  // 如果已有缓存且不强制刷新，直接返回
-  if (!scopedKey && mcpCache.systemPromptLoaded && !forceRefresh) {
-    return mcpCache.systemPrompt;
-  }
-  if (
-    scopedKey &&
-    Object.prototype.hasOwnProperty.call(
-      mcpCache.scopedSystemPrompts,
-      scopedKey,
-    ) &&
-    !forceRefresh
-  ) {
-    return mcpCache.scopedSystemPrompts[scopedKey];
-  }
+): Promise<McpGrant> {
+  const scopedClientIds = clientIds?.filter(Boolean).sort();
+  const key = JSON.stringify(scopedClientIds ?? null);
+  const grants = mcpCache.grants;
+  const cached = grants.get(key);
+  if (cached && !forceRefresh) return cached;
 
   const [tools, serverStates] = await Promise.all([
     getAllTools(),
     getMcpChatServerStates(),
   ]);
-  const allowedClientIds =
-    scopedClientIds.length > 0 ? new Set(scopedClientIds) : undefined;
+  const allowedClientIds = scopedClientIds && new Set(scopedClientIds);
 
   let toolsStr = "";
-  let hasActiveTools = false;
+  const allowedTools = new Map<string, Set<string>>();
 
   tools.forEach((i) => {
     // 跳过没有工具的客户端
@@ -449,7 +633,10 @@ async function getMcpSystemPrompt(
         return;
       }
 
-      hasActiveTools = true;
+      allowedTools.set(
+        i.clientId,
+        new Set(i.tools.tools.map((tool) => tool.name)),
+      );
       toolsStr += MCP_TOOLS_TEMPLATE.replace(
         "{{ clientId }}",
         i.clientId,
@@ -461,21 +648,16 @@ async function getMcpSystemPrompt(
   });
 
   // 如果没有活跃的工具，返回空字符串
-  let prompt = hasActiveTools
+  let prompt = allowedTools.size
     ? MCP_SYSTEM_TEMPLATE.replace("{{ MCP_TOOLS }}", toolsStr)
     : "";
-  if (prompt && scopedClientIds.length === 1) {
+  if (prompt && scopedClientIds?.length === 1) {
     prompt = prompt.replaceAll("{clientId}", scopedClientIds[0]);
   }
 
-  // 更新缓存
-  if (scopedKey) {
-    mcpCache.scopedSystemPrompts[scopedKey] = prompt;
-  } else {
-    mcpCache.systemPrompt = prompt;
-    mcpCache.systemPromptLoaded = true;
-  }
-  return prompt;
+  const grant = { key, prompt, tools: allowedTools };
+  grants.set(key, grant);
+  return grant;
 }
 
 async function checkMcpEnabledAndPreloadPrompt(): Promise<boolean> {
@@ -520,9 +702,7 @@ function resetMcpCache() {
     enabled: null,
     initialized: false,
     retryAfter: 0,
-    systemPrompt: "",
-    systemPromptLoaded: false,
-    scopedSystemPrompts: {},
+    grants: new Map(),
   };
   // 立即开始预加载新的系统提示
   return checkMcpEnabledAndPreloadPrompt().catch(() => {
@@ -597,8 +777,13 @@ export const useChatStore = createPersistStore(
       const sourceHash = summarySourceHash(session.messages, clear, end);
       const previousMemory = session.memoryPrompt;
       const oldCursor = session.lastSummarizeIndex;
+      const boundaryVersion = session.contextBoundaryVersion;
       const live = findSummarySession(session.id);
-      if (!live || (live.clearContextIndex ?? 0) !== clear)
+      if (
+        !live ||
+        live.contextBoundaryVersion !== boundaryVersion ||
+        (live.clearContextIndex ?? 0) !== clear
+      )
         return Promise.resolve(false);
       if (
         live.lastSummarizeIndex !== oldCursor ||
@@ -662,6 +847,7 @@ export const useChatStore = createPersistStore(
         if (settled) return;
         await request.api.llm.chat({
           messages: summaryMessages,
+          openaiPurpose: "summary",
           config: { ...request.config, stream: true },
           onController(c) {
             controller = c;
@@ -689,10 +875,13 @@ export const useChatStore = createPersistStore(
             let committed = false;
             get().updateTargetSession(session, (live) => {
               if (
+                live.contextBoundaryVersion !== boundaryVersion ||
                 (live.clearContextIndex ?? 0) !== clear ||
                 live.memoryPrompt !== previousMemory ||
                 live.lastSummarizeIndex !== oldCursor ||
                 !live.mask.modelConfig.sendMemory ||
+                (live.mask.modelConfig.historyMessageCount === 0 &&
+                  !getSessionContextBudget(live)) ||
                 live.messages.length < end ||
                 summarySourceHash(live.messages, clear, end) !== sourceHash
               )
@@ -724,48 +913,77 @@ export const useChatStore = createPersistStore(
       pending: ChatMessage | undefined,
       budget: number,
       background: boolean,
+      searchInput: string,
       signal?: AbortSignal,
     ): Promise<ChatMessage[]> {
       const { modelConfig } = session.mask;
+      const access = useAccessStore.getState();
+      const allTurns = modelConfig.reasoningContext === "all_turns";
+      const summarize = modelConfig.sendMemory && !allTurns;
+      const clear = session.clearContextIndex ?? 0;
+      const continuingMcp = !!pending?.isMcpResponse;
+      const recovery = session.messages
+        .slice(clear)
+        .some((m) => m.openaiResponsesRecoveryPending);
+      const maxOutput =
+        access.openaiMaxOutputTokens ?? modelConfig.max_output_tokens;
       const limit = getEffectiveOpenAIInputBudget(
         modelConfig.model,
-        modelConfig.max_output_tokens,
+        maxOutput,
         budget,
       );
-      const pendingText = pending ? getMessageTextContent(pending) : "";
-      let toolTokens = shouldEnableOpenAIResponsesWebSearch(pendingText)
-        ? estimateOpenAIContextTokens([{ type: "web_search" }])
-        : 0;
+      const webSearchMode = recovery
+        ? undefined
+        : getOpenAIWebSearchMode(searchInput);
+      let functionTools;
       if (
         session.mask.plugin?.length &&
-        !shouldRequireOpenAIResponsesWebSearch(pendingText) &&
-        !session.messages
-          .slice(session.clearContextIndex ?? 0)
-          .some((m) => m.openaiResponsesRecoveryPending)
+        webSearchMode !== "required" &&
+        !recovery
       ) {
         const { usePluginStore } = await import("./plugin");
-        const [tools] = usePluginStore
+        const { adaptPluginToolsForResponses } = await import(
+          "../client/platforms/openai-responses-tools"
+        );
+        const [tools, executors] = usePluginStore
           .getState()
           .getAsTools(session.mask.plugin);
-        toolTokens += estimateOpenAIContextTokens(tools);
+        functionTools = adaptPluginToolsForResponses(tools, executors).tools;
       }
-      const estimate = (msg: ChatMessage) =>
-        estimateHistoryMessage(
-          msg,
-          modelConfig.model,
-          modelConfig.inputImageDetail,
-        );
-      const fixedTokens =
-        fixed.reduce((n, msg) => n + estimate(msg), toolTokens) +
-        (pending ? estimate(pending) : 0);
+      const measure = createOpenAIHistoryMeter(
+        {
+          modelConfig: {
+            ...modelConfig,
+            max_output_tokens: maxOutput,
+            textVerbosity:
+              modelConfig.textVerbosity ?? access.openaiTextVerbosity,
+          },
+          effortLocked: access.lockedFields?.includes("reasoningEffort"),
+          contextBudget: budget,
+          truncation: "disabled",
+          store:
+            modelConfig.store ??
+            access.serverConfigSnapshot?.defaults.store ??
+            false,
+          disabledFeatures: access.serverConfigSnapshot?.openaiDisabledFeatures,
+          enableWebSearch: !!webSearchMode,
+          webSearchMode,
+          functionTools,
+        },
+        pending,
+      );
+      let cursor = summarize
+        ? getSummaryCursor(session, true, continuingMcp)
+        : clear;
+      const scope = () =>
+        openAIHistoryScope(session.id, clear, summarize ? cursor : 0);
+      const fixedTokens = measure(fixed, scope());
       if (fixedTokens > limit) {
         if (background) return [];
-        throw new Error(Locale.Error.ContextBudgetExceeded);
+        if (allTurns && !continuingMcp)
+          throw new OpenAIResponsesFixedInputContextLimitError();
+        throw new ChatContextBudgetError();
       }
-      const clear = session.clearContextIndex ?? 0;
-      let cursor = modelConfig.sendMemory
-        ? getSummaryCursor(session, true)
-        : clear;
       let memoryText = session.memoryPrompt;
       let summaryClient:
         | Awaited<ReturnType<typeof getSummaryClient>>
@@ -774,7 +992,7 @@ export const useChatStore = createPersistStore(
         const memory =
           cursor > clear
             ? ({
-                role: isGpt62Model(modelConfig.model) ? "assistant" : "system",
+                role: "assistant",
                 content: Locale.Store.Prompt.History(memoryText),
                 date: "",
               } as ChatMessage)
@@ -786,34 +1004,36 @@ export const useChatStore = createPersistStore(
               ...fixed.slice(memoryPosition),
             ]
           : fixed;
-        const prefixTokens =
-          fixedTokens + (memory ? estimateHistoryMessage(memory) : 0);
-        const turns = getHistoryTurns(
-          session.messages,
-          cursor,
-          modelConfig.model,
-          modelConfig.inputImageDetail,
+        const turns = getHistoryTurns(session.messages, cursor, continuingMcp);
+        const historyTokens = (history: ChatMessage[]) =>
+          measure(prefix.concat(history), scope());
+        const { total, messages, end } = selectBudgetedTurns(
+          turns,
+          limit,
+          historyTokens,
+          summarize,
         );
-        if (!modelConfig.sendMemory) {
-          const recent = selectRecentHistoryTurns(
-            turns,
-            turns.map((t) => t.tokens),
-            limit - fixedTokens,
-            new Error(Locale.Error.ContextBudgetExceeded),
-          );
-          return fixed.concat(recent);
-        }
-        const pinnedTokens = turns.reduce(
-          (n, t) => n + (t.pinned ? t.tokens : 0),
-          0,
-        );
-        if (fixedTokens + pinnedTokens > limit) {
+        if (
+          (recovery || continuingMcp) &&
+          total > limit &&
+          historyTokens(turns.flatMap((t) => (t.pinned ? t.messages : []))) >
+            limit
+        ) {
           if (background) return [];
-          throw new Error(Locale.Error.ContextBudgetExceeded);
+          if (continuingMcp) throw new ChatContextBudgetError();
+          if (allTurns) throw new OpenAIResponsesRecoveryContextLimitError();
+          throw new Error(Locale.Error.ContextRecoveryPending);
         }
-        const { total, end } = planRollingHistory(turns, prefixTokens, limit);
+        // If a pending tool result blocks compression, retain it and as much
+        // recent history as fits. The next successful reply releases the barrier.
+        if (summarize && recovery && total > limit && end === undefined) {
+          return prefix.concat(
+            selectBudgetedTurns(turns, limit, historyTokens, false).messages,
+          );
+        }
+        if (!summarize) return prefix.concat(messages);
         let completeThrough = end;
-        let replacedTokens = prefixTokens - fixedTokens;
+        let replacedTokens = 0;
         let exceedsSummaryInput = false;
         if (end !== undefined) {
           summaryClient ??= await getSummaryClient(session);
@@ -850,7 +1070,12 @@ export const useChatStore = createPersistStore(
               break;
             }
             completeThrough = turn.end;
-            replacedTokens += turn.tokens;
+          }
+          if (completeThrough !== undefined) {
+            const retained = turns.flatMap((t) =>
+              t.end > completeThrough! ? t.messages : [],
+            );
+            replacedTokens = total - measure(fixed.concat(retained), scope());
           }
         }
         const work =
@@ -865,8 +1090,7 @@ export const useChatStore = createPersistStore(
                 Math.min(Math.floor(limit / 2), replacedTokens - 1),
               );
         if (background) return [];
-        if (total <= limit)
-          return prefix.concat(turns.flatMap((turn) => turn.messages));
+        if (total <= limit) return prefix.concat(messages);
         if (exceedsSummaryInput)
           throw new Error(Locale.Error.ContextSummaryInputExceeded);
         if (!work || !(await work) || signal?.aborted)
@@ -904,6 +1128,8 @@ export const useChatStore = createPersistStore(
         newSession.topic = currentSession.topic;
         newSession.customInstructions = currentSession.customInstructions;
         newSession.clearContextIndex = currentSession.clearContextIndex;
+        newSession.contextBoundaryVersion =
+          currentSession.contextBoundaryVersion;
         newSession.memoryPrompt = currentSession.memoryPrompt;
         newSession.lastSummarizeIndex = currentSession.lastSummarizeIndex;
         newSession.memorySourceHash = currentSession.memorySourceHash;
@@ -1106,7 +1332,11 @@ export const useChatStore = createPersistStore(
         return session;
       },
 
-      onNewMessage(message: ChatMessage, targetSession: ChatSession) {
+      onNewMessage(
+        message: ChatMessage,
+        targetSession: ChatSession,
+        turn?: ChatTurn,
+      ) {
         get().updateTargetSession(targetSession, (session) => {
           session.messages = session.messages.concat();
           session.lastUpdate = Date.now();
@@ -1115,8 +1345,15 @@ export const useChatStore = createPersistStore(
         get().updateStat(message, targetSession);
 
         // 使用缓存的MCP状态进行检查
-        if (mcpCache.enabled) {
-          get().checkMcpJson(message, targetSession);
+        if (
+          mcpCache.enabled &&
+          !message.openaiResponsesRecoveryPending &&
+          hasMcpJsonStart(getMessageTextContentWithoutThinking(message))
+        ) {
+          get().checkMcpJson(message, targetSession, turn);
+          // The result has not been received yet. Wait for the final reply
+          // before allowing the request and result to enter a summary.
+          return;
         }
 
         void get()
@@ -1134,27 +1371,36 @@ export const useChatStore = createPersistStore(
           mcpClientIds?: string[];
           systemPrompt?: string;
           targetSession?: ChatSession;
+          openaiSearchInput?: string;
+          grant?: McpGrant;
+          pluginIds?: string[];
+          mcp?: ChatTurn["mcp"];
         },
       ) {
         const session =
           options?.targetSession ?? get().ensureCurrentSessionSaved();
         const modelConfig = { ...session.mask.modelConfig };
         const contextBudget = getSessionContextBudget(session);
-        const requestPluginIds = [...(session.mask.plugin ?? [])];
+        const requestPluginIds = [
+          ...(options?.pluginIds ?? session.mask.plugin ?? []),
+        ];
+        const turn: ChatTurn = {
+          mcpClientIds: options?.mcpClientIds?.slice(),
+          pluginIds: requestPluginIds,
+          systemPrompt: options?.systemPrompt,
+          openaiSearchInput:
+            options?.openaiSearchInput ?? (isMcpResponse ? "" : content),
+          grant: options?.grant,
+          mcp: options?.mcp,
+        };
         const pendingRecoveryMessageIds = new Set(
           session.messages
             .slice(session.clearContextIndex ?? 0)
-            .filter(
-              (message) =>
-                message.openaiResponsesRecoveryPending === true &&
-                canReuseOpenAIResponsesHistory(
-                  message.model,
-                  modelConfig.model,
-                ),
-            )
+            .filter((message) => message.openaiResponsesRecoveryPending)
             .map((message) => message.id),
         );
         const openaiResponsesRecoveryPending =
+          isOpenAIResponsesAdvancedModelConfig(modelConfig) &&
           pendingRecoveryMessageIds.size > 0;
         const isOpenAIImageGeneration = isOpenAIImageGenerationModelConfig({
           model: modelConfig.model,
@@ -1180,6 +1426,11 @@ export const useChatStore = createPersistStore(
           role: "user",
           content: mContent,
           isMcpResponse,
+          ...(!isMcpResponse &&
+          turn.openaiSearchInput !==
+            getMessageTextContent({ content: mContent, role: "user" })
+            ? { openaiSearchInput: turn.openaiSearchInput }
+            : {}),
         });
 
         const botMessage: ChatMessage = createMessage({
@@ -1200,24 +1451,26 @@ export const useChatStore = createPersistStore(
           messages: session.messages.slice(),
           mask: {
             ...session.mask,
+            plugin: requestPluginIds,
             context: session.mask.context.slice(),
             modelConfig: { ...modelConfig },
           },
         };
         const messageIndex = session.messages.length + 1;
 
-        // save user's and bot's message
-        get().updateTargetSession(session, (session) => {
-          const savedUserMessage = {
-            ...userMessage,
-            content: mContent,
-          };
-          session.messages = session.messages.concat([
-            savedUserMessage,
-            botMessage,
-          ]);
-        });
-        flushChatPersistence();
+        // A tool result stays out of persistence and sync until the final
+        // destination check after asynchronous request preparation.
+        let queued = false;
+        const queueMessages = () => {
+          get().updateTargetSession(session, (session) => {
+            session.messages = session.messages.concat([
+              { ...userMessage },
+              botMessage,
+            ]);
+          });
+          queued = true;
+          flushChatPersistence();
+        };
 
         const requestMessageId = botMessage.id ?? String(messageIndex);
         const preflightController = new AbortController();
@@ -1287,6 +1540,13 @@ export const useChatStore = createPersistStore(
           requestTerminal = userAborted ? "user-abort" : "error";
           streamUpdateCoalescer?.cancel();
           cleanupRequest();
+          if (isMcpResponse)
+            offerLocalMcpResult(
+              content,
+              queued,
+              error instanceof ChatContextBudgetError,
+            );
+          if (!queued) return;
 
           if (!userAborted) {
             const detail = error instanceof Error ? error.message : undefined;
@@ -1339,12 +1599,18 @@ export const useChatStore = createPersistStore(
           requestMessageId,
           preflightController,
         );
+        // Subscribers must see an owner as soon as a streaming message appears.
+        if (!isMcpResponse) queueMessages();
 
         // get recent messages after the visible messages are queued
         let recentMessages: ChatMessage[];
         try {
           recentMessages = await get().getMessagesWithMemory({
-            ...options,
+            ...turn,
+            onMcpGrant: (grant: McpGrant) => {
+              turn.grant = grant;
+            },
+            recovering: openaiResponsesRecoveryPending,
             session: promptSession,
             pendingUserMessage: userMessage,
             signal: preflightController.signal,
@@ -1358,13 +1624,32 @@ export const useChatStore = createPersistStore(
         const sendMessages = recentMessages.concat(userMessage);
         const recoveryMessageIds = new Set(
           recentMessages
-            .filter((message) => pendingRecoveryMessageIds.has(message.id))
-            .map((message) => message.id),
+            .filter((m) => pendingRecoveryMessageIds.has(m.id))
+            .map((m) => m.id),
+        );
+        const recoverySources = new Set(
+          promptSession.messages
+            .filter(
+              (m) =>
+                m.openaiResponsesRecoveryPending &&
+                recoveryMessageIds.has(m.id) &&
+                hasClosedResponsesFunctionTrace(m),
+            )
+            .map((m) => summarySourceHash([m], 0, 1)),
         );
 
         try {
           const { getClientApi } = await import("../client/api");
           if (requestSettled || preflightController.signal.aborted) return;
+          if (isMcpResponse) {
+            if (!canContinueMcp(findSummarySession(session.id), turn)) {
+              settleRequestFailure(
+                new Error(Locale.Mcp.Chat.ResultNotForwarded),
+              );
+              return;
+            }
+            queueMessages();
+          }
           const api: ClientApi = getClientApi(modelConfig.providerName);
           streamUpdateCoalescer = createStreamUpdateCoalescer(
             () => {
@@ -1381,17 +1666,31 @@ export const useChatStore = createPersistStore(
           const request = api.llm.chat({
             messages: sendMessages,
             config: { ...modelConfig, stream: true },
-            allowTools: true,
+            allowTools: !openaiResponsesRecoveryPending,
             pluginIds: requestPluginIds,
+            openaiSearchInput: turn.openaiSearchInput,
+            openaiPurpose:
+              isMcpResponse || openaiResponsesRecoveryPending
+                ? "continuation"
+                : "chat",
             openaiResponsesRecoveryPending,
-            openaiContextBudget: contextBudget || undefined,
-            openaiHistoryScope: JSON.stringify([
+            openaiContextBudget: getRequestInputLimit(
+              modelConfig,
+              contextBudget,
+            ),
+            openaiHistoryScope: openAIHistoryScope(
               session.id,
-              promptSession.clearContextIndex ?? 0,
-              modelConfig.sendMemory
-                ? getSummaryCursor(promptSession, contextBudget > 0)
+              promptSession.clearContextIndex,
+              modelConfig.sendMemory &&
+                modelConfig.reasoningContext !== "all_turns" &&
+                (contextBudget > 0 || modelConfig.historyMessageCount !== 0)
+                ? getSummaryCursor(
+                    promptSession,
+                    contextBudget > 0,
+                    isMcpResponse,
+                  )
                 : 0,
-            ]),
+            ),
             onUpdate(message) {
               if (requestSettled) return;
               botMessage.streaming = true;
@@ -1422,16 +1721,24 @@ export const useChatStore = createPersistStore(
               try {
                 const isRecoveryPending =
                   metadata?.openaiResponsesRecoveryPending === true;
+                // Gateways may complete with an ID and output_text only.
+                // A cancelled stream can also finish with partial text.
                 if (
                   !isRecoveryPending &&
-                  Array.isArray(metadata?.openaiResponsesOutput) &&
+                  recoverySources.size &&
+                  !activeController?.signal.aborted &&
+                  typeof message === "string" &&
+                  message.trim() &&
+                  (metadata?.openaiResponseId?.trim() ||
+                    metadata?.openaiResponsesOutput?.length) &&
                   isOpenAIResponsesAdvancedModelConfig(modelConfig)
                 ) {
                   get().updateTargetSession(session, (session) => {
                     session.messages.forEach((message) => {
                       if (
                         message.openaiResponsesRecoveryPending &&
-                        recoveryMessageIds.has(message.id)
+                        recoveryMessageIds.has(message.id) &&
+                        recoverySources.has(summarySourceHash([message], 0, 1))
                       ) {
                         message.openaiResponsesRecoveryPending = false;
                       }
@@ -1442,7 +1749,30 @@ export const useChatStore = createPersistStore(
                   botMessage.content = message;
                   applyResponseMetadata(metadata);
                   botMessage.date = new Date().toLocaleString();
-                  get().onNewMessage(botMessage, session);
+                  if (
+                    turn.grant &&
+                    hasMcpJsonStart(
+                      getMessageTextContentWithoutThinking(botMessage),
+                    )
+                  ) {
+                    turn.mcp = {
+                      model: modelConfig.model,
+                      providerName: modelConfig.providerName,
+                      clearIndex: promptSession.clearContextIndex ?? 0,
+                      contextBoundaryVersion:
+                        promptSession.contextBoundaryVersion,
+                      messages: [
+                        ...(turn.mcp?.messages ?? []),
+                        mcpTurnMessage(userMessage),
+                        mcpTurnMessage(botMessage),
+                      ],
+                    };
+                  }
+                  get().onNewMessage(
+                    botMessage,
+                    session,
+                    openaiResponsesRecoveryPending ? undefined : turn,
+                  );
                 } else {
                   get().updateTargetSession(session, (session) => {
                     session.messages = session.messages.concat();
@@ -1546,9 +1876,15 @@ export const useChatStore = createPersistStore(
       getMemoryPrompt(targetSession?: ChatSession) {
         const session = targetSession ?? get().currentSession();
 
-        if (session.memoryPrompt.length) {
+        const budget = getSessionContextBudget(session);
+        if (
+          session.mask.modelConfig.sendMemory &&
+          (budget || session.mask.modelConfig.historyMessageCount !== 0) &&
+          getSummaryCursor(session, budget > 0) >
+            (session.clearContextIndex ?? 0)
+        ) {
           return {
-            role: "system",
+            role: "assistant",
             content: Locale.Store.Prompt.History(session.memoryPrompt),
             date: "",
           } as ChatMessage;
@@ -1558,6 +1894,11 @@ export const useChatStore = createPersistStore(
       async getMessagesWithMemory(options?: {
         mcpClientIds?: string[];
         systemPrompt?: string;
+        grant?: McpGrant;
+        mcp?: ChatTurn["mcp"];
+        onMcpGrant?: (grant: McpGrant) => void;
+        recovering?: boolean;
+        openaiSearchInput?: string;
         session?: ChatSession;
         pendingUserMessage?: ChatMessage;
         backgroundSummary?: boolean;
@@ -1592,12 +1933,13 @@ export const useChatStore = createPersistStore(
             session.mask.modelConfig.model.startsWith("chatgpt-"));
 
         let mcpSystemPrompt = "";
-        if (mcpCache.enabled) {
+        if (mcpCache.enabled && !options?.recovering) {
           try {
-            mcpSystemPrompt = await getMcpSystemPrompt(
-              false,
-              options?.mcpClientIds,
-            );
+            const grant =
+              options?.grant ??
+              (await getMcpSystemPrompt(false, options?.mcpClientIds));
+            mcpSystemPrompt = grant.prompt;
+            options?.onMcpGrant?.(grant);
           } catch {
             console.error("[MCP] failed to resolve chat tools");
           }
@@ -1610,7 +1952,9 @@ export const useChatStore = createPersistStore(
 
         let systemPrompts: ChatMessage[] = [];
         const stablePrefix =
-          supportsAdvancedResponses && isGpt62Model(modelConfig.model);
+          supportsAdvancedResponses &&
+          getOpenAIResponsesModelCapabilities(modelConfig.model)
+            ?.developerPrefix;
 
         // 修改这部分逻辑，确保不会发送空的系统提示词
         if (stablePrefix) {
@@ -1684,27 +2028,61 @@ export const useChatStore = createPersistStore(
             ]
           : [];
 
-        if (contextBudget > 0) {
+        const fixed = [
+          ...systemPrompts,
+          ...customInstructionPrompts,
+          ...contextPrompts,
+        ];
+        if (contextBudget === 0 && modelConfig.historyMessageCount === 0) {
+          // MCP is still answering the same user request. Keep only the
+          // question and its tool exchange, never an earlier conversation.
+          if (options?.pendingUserMessage?.isMcpResponse && options.mcp) {
+            return fixed.concat(options.mcp.messages);
+          }
+          // Recover completed side effects once, without reviving the prior
+          // question, stored response chain, or model-specific reasoning.
+          if (supportsAdvancedResponses) {
+            for (const message of messages.slice(clearContextIndex)) {
+              if (!message.openaiResponsesRecoveryPending) continue;
+              const content = summarizeCrossModelToolResults(message);
+              if (content)
+                fixed.push({
+                  id: message.id,
+                  role: "assistant",
+                  content,
+                  date: "",
+                });
+            }
+          }
+          return fixed;
+        }
+        const requestLimit = getRequestInputLimit(modelConfig, contextBudget);
+        if (requestLimit && (contextBudget > 0 || preserveAllReasoningTurns)) {
           return getBudgetedHistory(
             session,
-            [...systemPrompts, ...customInstructionPrompts, ...contextPrompts],
+            fixed,
             systemPrompts.length + customInstructionPrompts.length,
             options?.pendingUserMessage,
-            contextBudget,
+            requestLimit,
             !!options?.backgroundSummary,
+            options?.openaiSearchInput ?? "",
             options?.signal,
           );
         }
 
         const memoryPrompt = session.memoryPrompt.length
           ? ({
-              role: stablePrefix ? "assistant" : "system",
+              role: "assistant",
               content: Locale.Store.Prompt.History(session.memoryPrompt),
               date: "",
             } as ChatMessage)
           : undefined;
         // long term memory
-        const longTermMemoryStartIndex = getSummaryCursor(session);
+        const longTermMemoryStartIndex = getSummaryCursor(
+          session,
+          false,
+          options?.pendingUserMessage?.isMcpResponse,
+        );
         const shouldSendLongTermMemory =
           modelConfig.sendMemory &&
           session.memoryPrompt &&
@@ -1736,6 +2114,15 @@ export const useChatStore = createPersistStore(
           : Math.max(clearContextIndex, memoryStartIndex);
         const maxTokenThreshold = modelConfig.max_output_tokens;
         const requiredReplayMessageIndexes = new Set<number>();
+        if (options?.pendingUserMessage?.isMcpResponse && options.mcp) {
+          const start = totalMessageCount - options.mcp.messages.length;
+          for (
+            let i = Math.max(clearContextIndex, start);
+            i < totalMessageCount;
+            i++
+          )
+            requiredReplayMessageIndexes.add(i);
+        }
         for (
           let i = totalMessageCount - 1;
           supportsAdvancedResponses && i >= clearContextIndex;
@@ -1790,7 +2177,10 @@ export const useChatStore = createPersistStore(
             | undefined;
           for (let i = contextStartIndex; i < totalMessageCount; i += 1) {
             const msg = messages[i];
-            if (msg?.role === "user" || !currentSegment) {
+            if (
+              !currentSegment ||
+              (msg?.role === "user" && !msg.isMcpResponse)
+            ) {
               currentSegment = { messages: [], pinned: false };
               segments.push(currentSegment);
             }
@@ -1865,6 +2255,8 @@ export const useChatStore = createPersistStore(
           session.memoryPrompt = "";
           session.lastSummarizeIndex = 0;
           session.clearContextIndex = undefined;
+          session.contextBoundaryVersion = undefined;
+          session.deletedClearedMessageIds = undefined;
           session.memorySourceHash = undefined;
         });
       },
@@ -1894,53 +2286,48 @@ export const useChatStore = createPersistStore(
           refreshTitle ||
           (config.enableAutoGenerateTitle && session.topic === DEFAULT_TOPIC);
         let client: Awaited<ReturnType<typeof getSummaryClient>> | undefined;
-        const messages = shouldCheckTitle
-          ? session.messages.map(toSummaryMessage)
-          : [];
-
-        // should summarize topic after chating more than 50 words
+        const messages = shouldCheckTitle ? getTitleMessages(session) : [];
         const SUMMARIZE_MIN_LEN = 50;
         if (
-          (config.enableAutoGenerateTitle &&
-            session.topic === DEFAULT_TOPIC &&
-            countMessages(messages) >= SUMMARIZE_MIN_LEN) ||
-          refreshTitle
+          messages.length > 0 &&
+          (refreshTitle || countMessages(messages) >= SUMMARIZE_MIN_LEN)
         ) {
-          const startIndex = Math.max(
-            0,
-            messages.length - modelConfig.historyMessageCount,
+          const topicMessages = messages.concat(
+            createMessage({
+              role: "user",
+              content: Locale.Store.Prompt.Topic,
+            }),
           );
-          const topicMessages = messages
-            .slice(
-              startIndex < messages.length ? startIndex : messages.length - 1,
-              messages.length,
-            )
-            .concat(
-              createMessage({
-                role: "user",
-                content: Locale.Store.Prompt.Topic,
-              }),
-            );
+          const previousTopic = session.topic;
+          const titleSource = JSON.stringify(messages);
           client = await getSummaryClient(session);
           client.api.llm.chat({
             messages: topicMessages,
+            openaiPurpose: "title",
             config: {
               ...client.config,
               stream: false,
             },
             onFinish(message, responseRes) {
               if (responseRes?.status === 200) {
-                get().updateTargetSession(
-                  session,
-                  (session) =>
-                    (session.topic =
-                      message.length > 0 ? trimTopic(message) : DEFAULT_TOPIC),
-                );
+                get().updateTargetSession(session, (session) => {
+                  if (
+                    session.topic === previousTopic &&
+                    JSON.stringify(getTitleMessages(session)) === titleSource
+                  )
+                    session.topic =
+                      message.length > 0 ? trimTopic(message) : DEFAULT_TOPIC;
+                });
               }
             },
           });
         }
-        if (!modelConfig.sendMemory || allTurns) return;
+        if (
+          !modelConfig.sendMemory ||
+          allTurns ||
+          (!budget && modelConfig.historyMessageCount === 0)
+        )
+          return;
         if (budget > 0) {
           // The same planner accounts for fixed input and whole tool turns both
           // after a reply and immediately before the next ordinary request.
@@ -2040,20 +2427,25 @@ export const useChatStore = createPersistStore(
         });
       },
       /** check if the message contains MCP JSON and execute the MCP action */
-      checkMcpJson(message: ChatMessage, targetSession?: ChatSession) {
+      checkMcpJson(
+        message: ChatMessage,
+        targetSession?: ChatSession,
+        turn?: ChatTurn,
+      ) {
         // 直接使用缓存的MCP状态
         if (!mcpCache.enabled) return;
 
-        const content = getMessageTextContent(message);
+        const content = getMessageTextContentWithoutThinking(message);
         if (hasMcpJsonStart(content)) {
           const actionSession = targetSession ?? get().currentSession();
+          const originalCommand = message.content;
           const settleMcpRequestFailure = () => {
             const failureMessage = formatFailedMcpRequestForChat();
             get().updateTargetSession(actionSession, (session) => {
               const targetMessage = session.messages.find(
                 (item) => item.id === message.id,
               );
-              if (targetMessage) {
+              if (targetMessage && targetMessage.content === originalCommand) {
                 targetMessage.content = failureMessage;
                 targetMessage.streaming = false;
                 targetMessage.isError = true;
@@ -2075,14 +2467,55 @@ export const useChatStore = createPersistStore(
           try {
             const mcpRequest = extractMcpJson(content);
             if (mcpRequest) {
+              const grant = turn?.grant;
+              const name = mcpRequest.mcp?.params?.name;
+              const live = findSummarySession(actionSession.id);
+              if (
+                !live?.messages
+                  .slice(live.clearContextIndex ?? 0)
+                  .some(
+                    (m) => m.id === message.id && m.content === message.content,
+                  )
+              )
+                return;
+              if (
+                !grant ||
+                mcpRequest.mcp?.method !== "tools/call" ||
+                !grant.tools.get(mcpRequest.clientId)?.has(name) ||
+                !canContinueMcp(live, turn)
+              ) {
+                settleMcpRequestFailure();
+                return;
+              }
               executeMcpAction(mcpRequest.clientId, mcpRequest.mcp)
                 .then(async (result) => {
                   const formattedResult = formatMcpToolResultForChat(
                     mcpRequest.clientId,
                     result,
                   );
-                  get().onUserInput(formattedResult, [], true, {
-                    targetSession: actionSession,
+                  let authorized = false;
+                  try {
+                    const [enabled, states] = await Promise.all([
+                      isMcpEnabled(),
+                      getMcpChatServerStates(),
+                    ]);
+                    const server = states[mcpRequest.clientId];
+                    authorized =
+                      enabled &&
+                      server?.status === "active" &&
+                      (turn.mcpClientIds !== undefined ||
+                        server.chatDefaultEnabled !== false);
+                  } catch {
+                    console.error("[MCP] failed to verify tool access");
+                  }
+                  const live = findSummarySession(actionSession.id);
+                  if (!authorized || !canContinueMcp(live, turn)) {
+                    offerLocalMcpResult(formattedResult);
+                    return;
+                  }
+                  await get().onUserInput(formattedResult, [], true, {
+                    ...turn,
+                    targetSession: live,
                   });
                 })
                 .catch(() => {
@@ -2111,6 +2544,22 @@ export const useChatStore = createPersistStore(
     name: StoreKey.Chat,
     storage: chatPersistStorage,
     version: 3.6,
+    merge(persistedState, currentState) {
+      const snapshot = persistedState as
+        | Partial<typeof DEFAULT_CHAT_STATE>
+        | undefined;
+      if (!snapshot) return currentState;
+      // Even a current-version snapshot can contain an interrupted request
+      // or a retired preset imported by a previous release.
+      const restore = (session: ChatSession) => {
+        recoverInterruptedStreams(session);
+        session.mask = stripRetiredBuiltinContext(session.mask);
+        restoreOpenAIReasoningContext(session.mask.modelConfig);
+      };
+      snapshot.sessions?.forEach(restore);
+      if (snapshot.temporarySession) restore(snapshot.temporarySession);
+      return { ...currentState, ...snapshot };
+    },
     partialize(state) {
       const {
         temporarySession,

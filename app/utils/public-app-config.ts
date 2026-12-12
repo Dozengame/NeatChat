@@ -4,6 +4,7 @@ import { DEFAULT_MODELS, ServiceProvider } from "../constant";
 import { collectModels, getModelProvider } from "./model";
 import { isGptImage2, OPENAI_IMAGE_DEFAULT_MODEL } from "./openai-image";
 import type {
+  OpenAIDisabledFeatures,
   OpenAIResponsesInputImageDetail,
   OpenAIResponsesPromptCacheMode,
   OpenAIResponsesReasoningContext,
@@ -83,6 +84,8 @@ export type PublicAppConfig = {
   allowedModels: string[];
   reasoningEffortAllowlist?: OpenAIResponsesReasoningEffortAllowlist;
   reasoningEffortDefaults?: OpenAIResponsesReasoningEffortDefaults;
+  openaiDisabledFeatures?: OpenAIDisabledFeatures;
+  configuredReasoningMode?: OpenAIResponsesReasoningMode;
   configuredReasoningContext?: OpenAIResponsesReasoningContext;
   lockedFields: string[];
   serverFlags: {

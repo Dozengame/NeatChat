@@ -1,4 +1,7 @@
 jest.mock("nanoid", () => ({ nanoid: () => "summary-session-id" }));
+jest.mock("../app/mcp/actions", () => ({
+  isMcpEnabled: jest.fn(async () => false),
+}));
 
 const chat = jest.fn();
 jest.mock("../app/client/api", () => ({
@@ -159,6 +162,8 @@ describe("summarizeSession request config", () => {
     ["gpt-6.2-sol", "all_turns"],
     ["gpt-6.1-terra", "current_turn"],
     ["gpt-6-sol", "current_turn"],
+    ["gpt-6.1-sol", "current_turn"],
+    ["gpt-6.3-astra", "current_turn"],
   ] as const)(
     "adapts inherited %s/%s summary settings without changing the conversation",
     async (summaryModel, context) => {
@@ -178,6 +183,7 @@ describe("summarizeSession request config", () => {
       const target = session("summary-context", {
         model: "gpt-6-luna",
         reasoningContext: context,
+        reasoningMode: "pro",
         compressModel: summaryModel,
         compressProviderName: ServiceProvider.OpenAI,
         contextBudgetTokens: 0,
@@ -203,13 +209,115 @@ describe("summarizeSession request config", () => {
       for (const [options] of chat.mock.calls) {
         expect(options.config.model).toBe(summaryModel);
         expect(options.config.reasoningContext).toBe(
-          summaryModel === "gpt-6-sol" ? context : "auto",
+          summaryModel === "gpt-6.1-sol" ? context : "auto",
+        );
+        expect(options.config.reasoningMode).toBe(
+          summaryModel === "gpt-6.3-astra" ? "standard" : "pro",
+        );
+        expect(options.openaiPurpose).toBe(
+          options.config.stream ? "summary" : "title",
         );
       }
+      expect(target.mask.modelConfig.reasoningMode).toBe("pro");
       expect(target.mask.modelConfig.reasoningContext).toBe(context);
       if (context !== "all_turns") expect(target.memoryPrompt).toBe("summary");
     },
   );
+
+  test("auto titles use only bounded visible text since the last context reset", async () => {
+    const target = session("title", { sendMemory: false });
+    target.messages[0].content = "Do not reuse the previous topic.";
+    target.clearContextIndex = 1;
+    target.messages[1].content = [
+      { type: "text", text: "Visible question" },
+      {
+        type: "image_url",
+        image_url: { url: "data:image/png;base64,private-image" },
+      },
+    ];
+    target.messages[1].role = "user";
+    target.messages.push(
+      {
+        id: "call",
+        role: "assistant",
+        date: "",
+        content: "```json:mcp:demo\nprivate-arguments\n```",
+      },
+      {
+        id: "result",
+        role: "user",
+        date: "",
+        isMcpResponse: true,
+        content: "private-result",
+      },
+      {
+        id: "last",
+        role: "assistant",
+        date: "",
+        content:
+          "<think>private-thinking</think>Visible answer " + "x".repeat(640),
+        openaiResponsesOutput: [
+          { type: "reasoning", encrypted_content: "private-cipher" },
+          {
+            type: "function_call",
+            name: "read",
+            call_id: "a",
+            arguments: "private-arguments",
+          },
+          {
+            type: "function_call_output",
+            call_id: "a",
+            output: "private-output",
+          },
+        ],
+      },
+    );
+    useChatStore.setState({
+      sessions: [target],
+      currentSessionIndex: 0,
+      temporarySession: undefined,
+    });
+    await useChatStore.getState().summarizeSession(false, target);
+    expect(chat).toHaveBeenCalledTimes(1);
+    const request = chat.mock.calls[0][0];
+    expect(request.openaiPurpose).toBe("title");
+    expect(request.messages[1].content.length).toBeLessThanOrEqual(512);
+    const value = JSON.stringify(request.messages);
+    expect(value).toContain("Visible question");
+    expect(value).toContain("Visible answer");
+    expect(value).not.toMatch(
+      /private-|previous topic|image_url|json:mcp|function_call/,
+    );
+    target.clearContextIndex = target.messages.length;
+    request.onFinish("stale title", { status: 200 });
+    expect(target.topic).toBe(DEFAULT_TOPIC);
+  });
+
+  test("never attaches memory, starts a summary or retains IDs at a zero count", async () => {
+    const target = session("count-zero", {
+      model: "gpt-6-luna",
+      historyMode: "count",
+      historyMessageCount: 0,
+      enableInjectSystemPrompts: false,
+      store: true,
+    });
+    target.messages[1].openaiResponseId = "previous-id";
+    target.messages[1].openaiResponseStored = true;
+    target.memoryPrompt = "previous summary";
+    target.lastSummarizeIndex = 2;
+    useAppConfig.setState({ enableAutoGenerateTitle: false });
+    useChatStore.setState({
+      sessions: [target],
+      currentSessionIndex: 0,
+      temporarySession: undefined,
+    });
+    await useChatStore.getState().summarizeSession(false, target);
+    expect(chat).not.toHaveBeenCalled();
+    expect(useChatStore.getState().getMemoryPrompt(target)).toBeUndefined();
+    expect(
+      await useChatStore.getState().getMessagesWithMemory({ session: target }),
+    ).toEqual([]);
+  });
 
   test("keeps the non-OpenAI default output budget without enabling tools", async () => {
     useAppConfig.setState((state) => ({
