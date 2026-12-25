@@ -1,6 +1,7 @@
 /* eslint-disable @next/next/no-img-element */
 import { type ChatMessage, useChatStore } from "../store/chat";
 import { useAppConfig } from "../store/config";
+import { REPO_URL } from "../constant";
 import Locale from "../locales";
 import { ConversationCopy as labels } from "../locales/conversations";
 import {
@@ -486,7 +487,7 @@ function ImagePreviewer(props: { messages: ChatMessage[]; topic: string }) {
           <div>
             <div className={styles["main-title"]}>NeatChat</div>
             <div className={styles["sub-title"]}>
-              github.com/tianzhentech/NeatChat
+              {REPO_URL.replace(/^https?:\/\//, "")}
             </div>
           </div>
           <div>

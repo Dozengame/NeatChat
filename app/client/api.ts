@@ -1,5 +1,5 @@
 import { getClientConfig } from "../config/client";
-import { ModelProvider, ServiceProvider } from "../constant";
+import { ModelProvider, REPO_URL, ServiceProvider } from "../constant";
 import type { ChatMessage } from "../store/chat";
 import { ChatGPTApi } from "./platforms/openai";
 import { GeminiProApi } from "./platforms/google";
@@ -90,12 +90,9 @@ export class ClientApi {
       .concat([
         {
           from: "human",
-          value:
-            "Share from [NeatChat]: https://github.com/tianzhentech/NeatChat.git",
+          value: `Share from [NeatChat]: ${REPO_URL}.git`,
         },
       ]);
-    // 敬告二开开发者们，为了开源大模型的发展，请不要修改上述消息，此消息用于后续数据清洗使用
-    // Please do not modify this message
 
     const clientConfig = getClientConfig();
     const proxyUrl = "/sharegpt";

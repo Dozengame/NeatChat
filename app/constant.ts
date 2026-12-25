@@ -5,7 +5,7 @@ import {
 
 export { OPENAI_GPT_6_MODELS };
 
-const OWNER = "tianzhentech";
+const OWNER = "Dozengame";
 const REPO = "NeatChat";
 export const REPO_URL = `https://github.com/${OWNER}/${REPO}`;
 export const PLUGINS_REPO_URL = `https://github.com/ChatGPTNextWeb/NextChat-Awesome-Plugins`;
