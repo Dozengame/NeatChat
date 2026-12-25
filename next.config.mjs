@@ -60,6 +60,15 @@ if (mode !== "export") {
   nextConfig.headers = async () => {
     return [
       {
+        source: "/:path*",
+        headers: [
+          {
+            key: "TDM-Reservation",
+            value: "1",
+          },
+        ],
+      },
+      {
         source: "/api/:path*",
         headers: CorsHeaders,
       },

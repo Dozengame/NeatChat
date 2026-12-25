@@ -2,8 +2,9 @@
 name = "nextchat"
 version = "0.1.0"
 description = "A cross platform app for LLM ChatBot."
-authors = ["Tianzhen"]
-license = "mit"
+authors = ["prinzchao"]
+license-file = "../LICENSE"
+publish = false
 repository = ""
 default-run = "nextchat"
 edition = "2021"
