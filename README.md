@@ -15,6 +15,6 @@ A clean, modern AI chat workspace built for everyday conversations, multimodal c
 
 ## License
 
-All modifications, additions, and the combined derivative distribution in this fork are copyrighted by [prinzchao](https://github.com/prinzchao) and licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`, a source-available license from [the-shop/mitnc](https://github.com/the-shop/mitnc/tree/v1.0)).
+This repository is licensed under [`MITNC-1.0`](LICENSE). See [`NOTICE`](NOTICE) for upstream attributions.
 
-Unmodified upstream portions from NextChat and NeatChat remain under their original MIT License terms and copyright notices; see [NOTICE](NOTICE) for details.
+Maintained by [@prinzchao](https://github.com/prinzchao).
