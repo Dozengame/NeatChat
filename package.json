@@ -1,7 +1,7 @@
 {
   "name": "nextchat",
   "private": false,
-  "license": "mit",
+  "license": "SEE LICENSE IN LICENSE",
   "scripts": {
     "mask": "npx tsx app/masks/build.ts",
     "mask:watch": "npx watch \"yarn mask\" app/masks",

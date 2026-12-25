@@ -8,9 +8,9 @@
 ![Web](https://img.shields.io/badge/Web-PWA-orange?logo=microsoftedge)
 ![Web](https://img.shields.io/badge/-Windows-blue?logo=windows)
 ![Release Badge](https://img.shields.io/github/v/release/tianzhentech/neatchat.svg)
-![License](https://img.shields.io/github/license/tianzhentech/neatchat.svg)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/tianzhentech/NeatChat.git)
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/Dozengame/NeatChat.git)
 
 
 
@@ -106,7 +106,7 @@
 | SiliconCloud | `siliconcloud`     | Perplexity | `perplexity`     |
 | Stability    | `stability`        | Flux       | `flux`           |
 
-1. 支持vercel一键部署：[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/tianzhentech/NeatChat.git)
+1. 支持vercel一键部署：[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/Dozengame/NeatChat.git)
 
 2. docker只需要替换官方**yidadaa/chatgpt-next-web:版本号**为**tianzhentech/chatgpt-next-web:latest**即可
 
@@ -146,3 +146,9 @@
  </picture>
 
 </a>
+
+## 📄 授权协议
+
+本仓库自上游 fork 后的所有差异化改动、新增内容及整体衍生分发由 [prinzchao](https://github.com/prinzchao) 署名版权，采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`，Source-Available 协议，源自 [the-shop/mitnc](https://github.com/the-shop/mitnc/tree/v1.0)）。
+
+未修改的上游既有代码（NextChat / NeatChat）保留其原始 MIT 许可与版权声明，详见 [NOTICE](NOTICE)。

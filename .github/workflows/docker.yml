@@ -29,6 +29,8 @@ jobs:
           tags: |
             type=raw,value=latest
             type=ref,event=tag
+          labels: |
+            org.opencontainers.image.licenses=LicenseRef-MITNC-1.0
       
       - 
         name: Set up QEMU

@@ -27,6 +27,7 @@ COPY . .
 RUN yarn build
 
 FROM base AS runner
+LABEL org.opencontainers.image.licenses="LicenseRef-MITNC-1.0"
 WORKDIR /app
 
 RUN apk add proxychains-ng
@@ -36,6 +37,7 @@ ENV OPENAI_API_KEY=""
 ENV GOOGLE_API_KEY=""
 ENV CODE=""
 
+COPY --from=builder /app/LICENSE /app/NOTICE ./
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/.next/standalone ./
 COPY --from=builder /app/.next/static ./.next/static

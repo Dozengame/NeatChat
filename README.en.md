@@ -7,9 +7,9 @@
 ![Web](https://img.shields.io/badge/Web-PWA-orange?logo=microsoftedge)
 ![Web](https://img.shields.io/badge/-Windows-blue?logo=windows)
 ![Release Badge](https://img.shields.io/github/v/release/tianzhentech/neatchat.svg)
-![License](https://img.shields.io/github/license/tianzhentech/neatchat.svg)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/tianzhentech/NeatChat.git)
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/Dozengame/NeatChat.git)
 
 
 
@@ -105,7 +105,7 @@ All categories:
 | SiliconCloud  | `siliconcloud`       | Perplexity  | `perplexity`       |
 | Stability     | `stability`          | Flux        | `flux`             |
 
-1. One-click deployment with Vercel: [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/tianzhentech/NeatChat.git)
+1. One-click deployment with Vercel: [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/Dozengame/NeatChat.git)
 
 2. For Docker, simply replace the official **yidadaa/chatgpt-next-web:version** with **tianzhentech/chatgpt-next-web:latest**
 
@@ -145,3 +145,9 @@ This project does not seek sponsorship. However, if possible, you can support me
  </picture>
 
 </a>
+
+## 📄 License
+
+All modifications, additions, and the combined derivative distribution in this fork are copyrighted by [prinzchao](https://github.com/prinzchao) and licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`, a source-available license from [the-shop/mitnc](https://github.com/the-shop/mitnc/tree/v1.0)).
+
+Unmodified upstream portions from NextChat and NeatChat remain under their original MIT License terms and copyright notices; see [NOTICE](NOTICE) for details.

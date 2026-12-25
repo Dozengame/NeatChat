@@ -60,7 +60,8 @@
     "bundle": {
       "active": true,
       "category": "DeveloperTool",
-      "copyright": "2024, TianzhenTech All Rights Reserved.",
+      "copyright": "2026, prinzchao (https://github.com/prinzchao)",
+      "publisher": "prinzchao",
       "deb": {
         "depends": []
       },
@@ -81,7 +82,7 @@
         "providerShortName": null,
         "signingIdentity": null
       },
-      "resources": [],
+      "resources": ["../LICENSE", "../NOTICE"],
       "shortDescription": "NeatChat App",
       "targets": "all",
       "windows": {
