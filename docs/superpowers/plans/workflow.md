@@ -58,3 +58,7 @@ CI 的触发器、平台、检查以 `.github/workflows/` 为准；本地精简�
 ## 官方依据
 
 2026-09-06 核对：[GPT-6 Astra prompting](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6-astra#prompting-best-practices)、[AGENTS.md 加载规则](https://learn.chatgpt.com/docs/agent-configuration/agents-md)、[Skills 按需加载与编写](https://learn.chatgpt.com/docs/build-skills)。本仓库将这些指导落实为授权内持续执行、按需上下文、独立工作包并行与风险匹配验证；实际速度和质量需要任务样本验证，不能从规则长度推断。
+
+模型相关说明按核实日期理解。维护 Codex 执行策略时，重新核对[当前模型指南](https://developers.openai.com/api/docs/guides/latest-model.md)及宿主支持的能力。
+
+NeatChat 产品的模型兼容、Provider 契约和历史迁移规则独立维护。Codex 模型升级不自动改变产品支持范围或生产配置。
