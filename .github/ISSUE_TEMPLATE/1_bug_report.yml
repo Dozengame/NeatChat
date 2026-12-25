@@ -1,5 +1,5 @@
 name: '🐛 Bug Report'
-description: 'Report an bug'
+description: 'Report a bug'
 title: '[Bug] '
 labels: ['bug']
 body:
@@ -8,12 +8,10 @@ body:
       label: '📦 Deployment Method'
       multiple: true
       options:
-        - 'Official installation package'
         - 'Vercel'
-        - 'Zeabur'
-        - 'Sealos'
-        - 'Netlify'
         - 'Docker'
+        - 'Desktop App (Tauri)'
+        - 'Self-hosted / Local'
         - 'Other'
     validations:
       required: true
@@ -22,7 +20,6 @@ body:
       label: '📌 Version'
     validations:
       required: true
-  
   - type: dropdown
     attributes:
       label: '💻 Operating System'
@@ -33,7 +30,7 @@ body:
         - 'Ubuntu'
         - 'Other Linux'
         - 'iOS'
-        - 'iPad OS'
+        - 'iPadOS'
         - 'Android'
         - 'Other'
     validations:
@@ -63,13 +60,13 @@ body:
   - type: textarea
     attributes:
       label: '🐛 Bug Description'
-      description: A clear and concise description of the bug, if the above option is `Other`, please also explain in detail.
+      description: A clear and concise description of the bug. If any option above is `Other`, please explain in detail.
     validations:
       required: true
   - type: textarea
     attributes:
-      label: '📷 Recurrence Steps'
-      description: A clear and concise description of how to recurrence.
+      label: '📷 Steps to Reproduce'
+      description: A clear and concise description of how to reproduce the issue.
   - type: textarea
     attributes:
       label: '🚦 Expected Behavior'
@@ -77,4 +74,4 @@ body:
   - type: textarea
     attributes:
       label: '📝 Additional Information'
-      description: If your problem needs further explanation, or if the issue you're seeing cannot be reproduced in a gist, please add more information here.
+      description: Add any other context, logs, or screenshots about the problem here.

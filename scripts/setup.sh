@@ -54,7 +54,7 @@ if ! command -v node >/dev/null || ! command -v git >/dev/null || ! command -v y
 fi
 
 # Clone the repository and install dependencies
-git clone https://github.com/tianzhentech/NeatChat.git
+git clone https://github.com/Dozengame/NeatChat.git
 cd NeatChat
 yarn install
 
