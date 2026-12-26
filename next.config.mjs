@@ -39,6 +39,12 @@ const nextConfig = {
   },
 };
 
+if (mode === "standalone") {
+  nextConfig.experimental.outputFileTracingIncludes = {
+    "/**": ["./LICENSE", "./NOTICE"],
+  };
+}
+
 const CorsHeaders = [
   { key: "Access-Control-Allow-Credentials", value: "true" },
   { key: "Access-Control-Allow-Origin", value: "*" },

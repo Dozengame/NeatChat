@@ -61,7 +61,6 @@
       "active": true,
       "category": "DeveloperTool",
       "copyright": "2026, prinzchao (https://github.com/prinzchao)",
-      "publisher": "prinzchao",
       "deb": {
         "depends": []
       },
